@@ -1,0 +1,29 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: 0.14.0
+_src_path: gh:emcd/rust-project-common
+authors: ''
+cpu_architectures:
+- x86_64
+- arm64
+crate_name: intuitor
+crate_shape:
+- library
+- executable
+description: 'A camera obscura for terminals: MCP server for PTY control and deterministic
+    headless terminal screenshots.'
+enable_benchmarking: false
+enable_cargo_deny: false
+enable_custom_ci: false
+enable_documentation: false
+enable_fuzzing: false
+enable_property_tests: false
+enable_publication: true
+gh_owner: emcd
+operating_systems:
+- linux
+- macos
+platform_exclusions:
+- macos:x86_64
+project_name: intuitor
+rust_version: '1.98'
+workspace_mode: isolated

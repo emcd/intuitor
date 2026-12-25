@@ -1,0 +1,22 @@
+[package]
+name = "intuitor"
+version = "0.1.0"
+description = "A camera obscura for terminals: MCP server for PTY control and deterministic headless terminal screenshots."
+authors = []
+license = "Apache-2.0"
+repository = "https://github.com/emcd/intuitor"
+homepage = "https://github.com/emcd/intuitor"
+documentation = "https://docs.rs/intuitor/"
+readme = "README.md"
+keywords = ["mcp", "pty", "terminal", "tui", "screenshot"]
+categories = ["command-line-utilities", "development-tools"]
+edition = "2024"
+rust-version = "1.98"
+include = ["src/**", "data/**", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", "README.md", "LICENSE.txt", "documentation/**"]
+[workspace]
+[lib]
+name = "intuitor"
+path = "src/lib.rs"
+[[bin]]
+name = "intuitor"
+path = "src/bin/intuitor.rs"
