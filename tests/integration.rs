@@ -3,6 +3,8 @@
 
 #![cfg(all(feature = "runtime", unix))]
 
+#[path = "integration/mcp_stdio.rs"]
+mod mcp_stdio;
 #[path = "integration/pty_launch.rs"]
 mod pty_launch;
 #[path = "integration/pty_lifecycle.rs"]

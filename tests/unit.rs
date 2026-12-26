@@ -5,3 +5,5 @@
 mod capture;
 #[path = "unit/configuration.rs"]
 mod configuration;
+#[path = "unit/mcp.rs"]
+mod mcp;

@@ -5,27 +5,85 @@
 [![Package Version](https://img.shields.io/crates/v/intuitor)](https://crates.io/crates/intuitor/)
 [![Documentation](https://docs.rs/intuitor/badge.svg)](https://docs.rs/intuitor/)
 
-A camera obscura for terminals: MCP server for PTY control and deterministic headless terminal screenshots.
+📷 **A camera obscura for terminals** — a Rust MCP server for interactive PTY session control and deterministic headless terminal screenshots.
 
-> TODO: Provide project description and key features.
+Intuitor runs interactive terminal programs inside owned PTY sessions backed by `libghostty-vt` and renders pixel-exact screenshots on CPU alongside grounded plain text and viewport metadata. Vision-capable agents can inspect layout, color, borders, cursors, and Kitty graphics without guessing from raw escape streams or relying on host GPU drivers.
+
+## Key Features ⭐
+
+* **Deterministic CPU screenshots:** Renders styled terminal viewports to byte-identical PNG or lossless WebP using bundled DejaVu Sans Mono fonts (or custom fonts), 10 built-in color schemes, geometric box-drawing/block/Braille primitives, and 3-layer Kitty graphics compositing.
+* **Grounded multimodal capture:** Pairs every screenshot (disk-cached by default or bounded inline MCP image blocks) with the plain-text screen grid, cursor position, crop geometry, canonical `frame_hash`, and retained-baseline `dirty_rows`.
+* **Mode-aware input and waiting:** Synchronizes keyboard, composed Kitty keys (`ctrl+enter`, `shift+enter`), bracketed paste, DEC 1004 focus events, and SGR mouse input with live terminal modes, and replaces blind sleeps with event-driven quiescence and condition waits.
+* **Fail-closed execution confinement:** Defaults to deny-all for `spawn_session` until the operator explicitly grants commands, arguments, working-directory roots, and environment overrides via CLI flags or TOML `[[allow-commands]]` / `[[deny-commands]]` rules.
+* **Degraded-terminal testing:** Toggle `kitty_graphics`, `kitty_keyboard`, and `color_depth` (`truecolor`, `color256`, `color16`) per server or per session to verify TUI fallback ladders visually.
 
 ## Installation 📦
 
-Add the crate to your project:
+Download a pre-built Linux or macOS binary from the [GitHub Releases](https://github.com/emcd/intuitor/releases) page (no local Zig toolchain required).
 
-```sh
-cargo add intuitor
-```
-
-Install the executable:
+To build and install the full server from source via Cargo, ensure [Zig 0.15.x](https://ziglang.org/) is available on `PATH` (required by `libghostty-vt-sys`):
 
 ```sh
 cargo install intuitor
 ```
 
+The crate also exposes its pure-Rust capture engine (`intuitor::capture`) and configuration modules without Zig when built as a library dependency with `--no-default-features`:
+
+```sh
+cargo add intuitor --no-default-features
+```
+
 ## Usage 💡
 
-> TODO: Provide usage examples.
+Starting `intuitor` (or `intuitor serve`) with no confinement flags launches the stdio MCP server in default-deny mode: `help` and `list_sessions` work immediately while every `spawn_session` call is refused with `confinement_denied`.
+
+Grant explicit command, argument, working-directory, and environment boundaries when launching the server for interactive TUI testing. Confinement governs only what Intuitor launches and is not an OS sandbox; any admitted interactive program executes with Intuitor's host user authority:
+
+```sh
+intuitor \
+  -C /path/to/workspace \
+  --cd-constraint /path/to/workspace \
+  --command-regex '^(cargo|pytest|sh)$' \
+  --allow-arguments \
+  --clear-environment \
+  --inherit-envvar PATH \
+  --inherit-envvar HOME \
+  --sessions-max 8 \
+  --color-scheme tokyo-night
+```
+
+For per-command rules, place a strict TOML policy file at your platform configuration directory (`intuitor.toml`, discovered via `approots` or overridden with `--config` / `INTUITOR_CONFIGURATION_DIRECTORY`). Each `[[allow-commands]]` entry is evaluated as a single complete grant and global `[[deny-commands]]` rules always take precedence:
+
+```toml
+sessions-max = 8
+color-scheme = "tokyo-night"
+cache-files-max = 128
+
+[[allow-commands]]
+command = "cargo"
+arguments-regex = "^(run|test)( --[a-z0-9-]+)*$"
+cd-constraints = ["/path/to/workspace"]
+
+[[deny-commands]]
+command = "vim"
+argument-regex = "^(-c|--cmd)$"
+```
+
+When developing against a live MCP client, wrap a local build with `mcp-revolver` so you can rebuild and reload without restarting the client session:
+
+```sh
+mcp-revolver \
+  --command target/debug/intuitor \
+  -- --allow-command --allow-arguments --cd-constraint /path/to/workspace
+```
+
+All ten MCP tools (`spawn_session`, `list_sessions`, `send_input`, `send_mouse`, `wait_for`, `get_snapshot`, `capture_screenshot`, `resize_terminal`, `close_session`, `help`) use strict `snake_case` parameters and reject unknown fields at runtime. Call `help` with no arguments (or `{"tool": "capture_screenshot"}`) to inspect the complete tool catalog and JSON Schemas.
+
+## Documentation 📚
+
+* [API Reference on docs.rs](https://docs.rs/intuitor/)
+* [Subsystem Architecture READMEs](https://github.com/emcd/intuitor/tree/master/src)
+* [Changelog](https://github.com/emcd/intuitor/blob/master/CHANGELOG.md)
 
 ## Contribution 🤝
 
