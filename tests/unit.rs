@@ -1,0 +1,5 @@
+//! Hermetic unit test suite (compiles and runs Zig-free under
+//! `--no-default-features` as well as default features).
+
+#[path = "unit/configuration.rs"]
+mod configuration;
