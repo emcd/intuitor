@@ -49,10 +49,19 @@ repos:
     require_serial: true
     fail_fast: true
 
-  - id: cargo-clippy
-    name: 'Lint (Rust: Clippy)'
+  - id: cargo-clippy-no-default-features
+    name: 'Lint (Rust: Clippy, Zig-Free)'
     language: system
     entry: 'cargo clippy --all-targets --no-default-features -- -D warnings'
+    pass_filenames: false
+    require_serial: true
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
+    fail_fast: true
+
+  - id: cargo-clippy-runtime
+    name: 'Lint (Rust: Clippy, Runtime)'
+    language: system
+    entry: 'cargo clippy --all-targets -- -D warnings'
     pass_filenames: false
     require_serial: true
     stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
@@ -77,24 +86,44 @@ repos:
     stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
 
-  - id: cargo-nextest
-    name: 'Test (Rust: cargo-nextest)'
+  - id: cargo-nextest-no-default-features
+    name: 'Test (Rust: cargo-nextest, Zig-Free)'
     language: system
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo nextest run --no-default-features --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml'"
     pass_filenames: false
     require_serial: true
     stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
-  - id: cargo-doctest
-    name: 'Test (Rust: doctests)'
+
+  - id: cargo-nextest-runtime
+    name: 'Test (Rust: cargo-nextest, Runtime)'
+    language: system
+    entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo nextest run --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml'"
+    pass_filenames: false
+    require_serial: true
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
+    fail_fast: true
+
+  - id: cargo-doctest-no-default-features
+    name: 'Test (Rust: doctests, Zig-Free)'
+    language: system
+    entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo test --doc --no-default-features --locked'"
+    pass_filenames: false
+    require_serial: true
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
+    fail_fast: true
+
+  - id: cargo-doctest-runtime
+    name: 'Test (Rust: doctests, Runtime)'
     language: system
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo test --doc --locked'"
     pass_filenames: false
     require_serial: true
     stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
-  - id: cargo-build-release
-    name: 'Build (Rust: release)'
+
+  - id: cargo-build-release-no-default-features
+    name: 'Build (Rust: release, Zig-Free)'
     language: system
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo build --release --locked --all-targets --no-default-features'"
     pass_filenames: false
@@ -102,8 +131,19 @@ repos:
     require_serial: true
     stages: [ 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
-  - id: cargo-nextest-release
-    name: 'Test (Rust: cargo-nextest, release)'
+
+  - id: cargo-build-release-runtime
+    name: 'Build (Rust: release, Runtime)'
+    language: system
+    entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo build --release --locked --all-targets'"
+    pass_filenames: false
+    always_run: true
+    require_serial: true
+    stages: [ 'pre-merge-commit', 'pre-push' ]
+    fail_fast: true
+
+  - id: cargo-nextest-release-no-default-features
+    name: 'Test (Rust: cargo-nextest, release, Zig-Free)'
     language: system
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo nextest run --no-default-features --release --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml'"
     pass_filenames: false
@@ -111,8 +151,29 @@ repos:
     require_serial: true
     stages: [ 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
-  - id: cargo-doctest-release
-    name: 'Test (Rust: doctests, release)'
+
+  - id: cargo-nextest-release-runtime
+    name: 'Test (Rust: cargo-nextest, release, Runtime)'
+    language: system
+    entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo nextest run --release --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml'"
+    pass_filenames: false
+    always_run: true
+    require_serial: true
+    stages: [ 'pre-merge-commit', 'pre-push' ]
+    fail_fast: true
+
+  - id: cargo-doctest-release-no-default-features
+    name: 'Test (Rust: doctests, release, Zig-Free)'
+    language: system
+    entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo test --doc --no-default-features --release --locked'"
+    pass_filenames: false
+    always_run: true
+    require_serial: true
+    stages: [ 'pre-merge-commit', 'pre-push' ]
+    fail_fast: true
+
+  - id: cargo-doctest-release-runtime
+    name: 'Test (Rust: doctests, release, Runtime)'
     language: system
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo test --doc --release --locked'"
     pass_filenames: false

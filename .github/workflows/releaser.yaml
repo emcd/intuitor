@@ -24,7 +24,7 @@ jobs:
     needs: [initialize]
     permissions:
       contents: read
-    uses: emcd/rust-project-common/.github/workflows/xrepo--tester.yaml@gha-1
+    uses: ./.github/workflows/common-tester.yaml
     with:
       platforms: ${{ needs.initialize.outputs.platforms }}
       cargo-profile: release
@@ -51,6 +51,11 @@ jobs:
 
       - name: Set Up Toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set Up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
 
       - name: Add Target
         env:
@@ -90,6 +95,11 @@ jobs:
       - name: Set Up Toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set Up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
       - name: Generate Lockfile If Missing
         run: test -f Cargo.lock || cargo generate-lockfile
         shell: bash
@@ -121,6 +131,11 @@ jobs:
 
       - name: Set Up Toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set Up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
 
       - name: Add Target
         env:
