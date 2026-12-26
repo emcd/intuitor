@@ -12,8 +12,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use thiserror::Error;
+
+pub use crate::capture::ColorDepth;
 
 pub use cli::{Cli, Command, ServeOptions};
 pub use confinement::{
@@ -55,31 +57,6 @@ pub const CACHE_FILES_MAX_MINIMUM: usize = 1;
 pub const SHUTDOWN_TIMEOUT_MS_DEFAULT: u64 = 5_000;
 /// Minimum valid `--shutdown-timeout-ms`.
 pub const SHUTDOWN_TIMEOUT_MS_MINIMUM: u64 = 100;
-
-/// Emulated terminal color depth controlling default `TERM`/`COLORTERM` and
-/// raster color quantization.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ColorDepth {
-    /// Full 24-bit RGB truecolor.
-    #[default]
-    Truecolor,
-    /// 256-color indexed palette.
-    Color256,
-    /// 16-color ANSI palette.
-    Color16,
-}
 
 /// Diagnostic log severity level.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
