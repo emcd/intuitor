@@ -167,6 +167,45 @@ impl SessionManager {
         &self.admission
     }
 
+    /// Returns the current [`SessionSummary`] for a single tracked session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PtyError::SessionNotFound`] if `session_id` is unknown or
+    /// [`PtyError::Io`] if the VT worker has shut down.
+    pub async fn session_summary(
+        &self,
+        session_id: Uuid,
+    ) -> Result<SessionSummary, PtyError> {
+        let entry = {
+            let guard = self.registry.lock().expect("registry lock");
+            guard
+                .sessions
+                .get(&session_id)
+                .cloned()
+                .ok_or(PtyError::SessionNotFound(session_id))?
+        };
+        let meta = query_worker_metadata(&entry.mailbox).await?;
+        let life = *entry.lifecycle_rx.borrow();
+        let act = *entry.activity_rx.borrow();
+        Ok(SessionSummary {
+            session_id: entry.session_id,
+            command: entry.command.clone(),
+            args: entry.args.clone(),
+            pid: entry.pid,
+            cols: meta.cols,
+            rows: meta.rows,
+            created_at: entry.created_at.clone(),
+            alive: life.alive,
+            exit_status: life
+                .exit_status
+                .and_then(ChildExitStatus::as_numeric),
+            output_eof: act.output_eof,
+            active_buffer: meta.active_buffer,
+            title: meta.title,
+        })
+    }
+
     /// Enumerates all tracked sessions (live and retained exited).
     pub async fn list_sessions(&self) -> Vec<SessionSummary> {
         let entries: Vec<Arc<SessionEntry>> = {

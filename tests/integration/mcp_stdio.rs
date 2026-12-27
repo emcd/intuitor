@@ -214,9 +214,11 @@ fn stdio_end_to_end_capture_file_inline_and_oversized_inline_paths() {
         "spawn_session",
         json!({
             "command": "/bin/sh",
-            "args": ["-c", "echo HELLO_STDIO_MCP; sleep 10"],
+            "args": ["-c", "printf '\\033]2;STDIO_TITLE\\007HELLO_STDIO_MCP\\n'; sleep 10"],
             "cols": 80,
-            "rows": 24
+            "rows": 24,
+            "wait_quiet_ms": 120,
+            "wait_timeout_ms": 3000
         }),
     );
     assert_ne!(spawned["result"]["isError"], json!(true), "{spawned}");
@@ -224,6 +226,7 @@ fn stdio_end_to_end_capture_file_inline_and_oversized_inline_paths() {
         spawned["result"]["content"][0]["text"].as_str().unwrap(),
     )
     .unwrap();
+    assert_eq!(spawn_json["session"]["title"], json!("STDIO_TITLE"));
     let session_id = spawn_json["session"]["session_id"]
         .as_str()
         .unwrap()

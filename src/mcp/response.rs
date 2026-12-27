@@ -117,7 +117,7 @@ pub(super) fn snapshot_metadata_json(
         && let Value::Object(root) = &mut payload
     {
         for (k, v) in map {
-            root.insert(k, v);
+            root.entry(k).or_insert(v);
         }
     }
     payload

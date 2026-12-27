@@ -101,7 +101,7 @@ impl IntuitorServer {
         // Validate ALL wait parameters BEFORE spawning or reserving slots.
         validate_wait_bounds(params.wait_quiet_ms, params.wait_timeout_ms)?;
 
-        let summary = self
+        let mut summary = self
             .manager
             .spawn_session(SpawnRequest {
                 command: params.command,
@@ -133,6 +133,13 @@ impl IntuitorServer {
                     .await);
             },
         };
+
+        if params.wait_quiet_ms.is_some()
+            && let Ok(refreshed) =
+                self.manager.session_summary(summary.session_id).await
+        {
+            summary = refreshed;
+        }
 
         if let Some(delivery) = params.image_delivery {
             let snap = match self
