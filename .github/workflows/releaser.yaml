@@ -52,10 +52,8 @@ jobs:
       - name: Set Up Toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set Up Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
+      - name: Set Up Build Environment
+        uses: ./.github/actions/setup-build-env
 
       - name: Add Target
         env:
@@ -95,10 +93,8 @@ jobs:
       - name: Set Up Toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set Up Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
+      - name: Set Up Build Environment
+        uses: ./.github/actions/setup-build-env
 
       - name: Generate Lockfile If Missing
         run: test -f Cargo.lock || cargo generate-lockfile
@@ -132,10 +128,8 @@ jobs:
       - name: Set Up Toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set Up Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
+      - name: Set Up Build Environment
+        uses: ./.github/actions/setup-build-env
 
       - name: Add Target
         env:

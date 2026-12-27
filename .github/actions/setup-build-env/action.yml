@@ -1,0 +1,33 @@
+name: Setup Build Environment
+description: Provision native build prerequisites (Zig 0.15.2 and compatible macOS Xcode SDK).
+
+runs:
+  using: composite
+  steps:
+
+    - name: Select Zig-Compatible Xcode (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Zig 0.15.2's internal Mach-O linker fails on Xcode >= 26.4 SDKs
+        # where system library stubs moved under arm64e-macos (fixed in Zig 0.16).
+        for candidate in \
+          /Applications/Xcode_26.3.app \
+          /Applications/Xcode_26.2.app \
+          /Applications/Xcode_26.1.1.app \
+          /Applications/Xcode_26.0.1.app; do
+          if [ -d "${candidate}/Contents/Developer" ]; then
+            sudo xcode-select -s "${candidate}/Contents/Developer"
+            echo "DEVELOPER_DIR=${candidate}/Contents/Developer" >> "${GITHUB_ENV}"
+            xcodebuild -version
+            xcrun --show-sdk-path
+            exit 0
+          fi
+        done
+        echo "::warning::No pre-26.4 Xcode found; using default $(xcode-select -p)"
+
+    - name: Set Up Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.15.2
