@@ -181,7 +181,7 @@ Intuitor exposes 10 tools over MCP stdio (`rmcp` 3.x). All Intuitor tool names, 
 
 ### Live Development with `mcp-revolver`
 
-When iterating on Intuitor locally behind an MCP client, wrap `./target/debug/intuitor` with `mcp-revolver` to rebuild and restart the server via `restart_server` without restarting the client session:
+When iterating on Intuitor locally behind an MCP client, wrap `./target/debug/intuitor` with [`mcp-revolver`](https://github.com/emcd/mcp-revolver) (a restartable stdio MCP proxy) so you can rebuild and reload the server via `restart_server` without restarting the client session:
 
 ```json
 {

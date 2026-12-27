@@ -5,17 +5,17 @@
 [![Package Version](https://img.shields.io/crates/v/intuitor)](https://crates.io/crates/intuitor/)
 [![Documentation](https://docs.rs/intuitor/badge.svg)](https://docs.rs/intuitor/)
 
-📷 **A camera obscura for terminals** — a Rust MCP server for interactive PTY session control and deterministic headless terminal screenshots.
+📷 **A camera obscura for terminals** — an MCP server for interactive headless terminal control and deterministic screenshots.
 
-Intuitor runs interactive terminal programs inside owned PTY sessions backed by `libghostty-vt` and renders pixel-exact screenshots on CPU alongside grounded plain text and viewport metadata. Vision-capable agents can inspect layout, color, borders, cursors, and Kitty graphics without guessing from raw escape streams or relying on host GPU drivers.
+Intuitor runs interactive terminal programs inside headless pseudo-tty sessions and renders pixel-exact screenshots alongside grounded plain text and viewport metadata. Vision-capable agents can inspect layout, color, borders, cursors, and [Kitty graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) without guessing from raw escape streams or relying on host GPU drivers.
 
 ## Key Features ⭐
 
-* **Deterministic CPU screenshots:** Renders styled terminal viewports to byte-identical PNG or lossless WebP using bundled DejaVu Sans Mono fonts (or custom fonts), 10 built-in color schemes, geometric box-drawing/block/Braille primitives, and 3-layer Kitty graphics compositing.
+* **Deterministic software rendering:** Rasterizes terminal viewports entirely on the CPU to byte-identical PNG or lossless WebP — requiring no GPU, display server, or host font setup — so screenshots stay reproducible across headless servers, containers, and CI runners.
 * **Grounded multimodal capture:** Pairs every screenshot (disk-cached by default or bounded inline MCP image blocks) with the plain-text screen grid, cursor position, crop geometry, canonical `frame_hash`, and retained-baseline `dirty_rows`.
-* **Mode-aware input and waiting:** Synchronizes keyboard, composed Kitty keys (`ctrl+enter`, `shift+enter`), bracketed paste, DEC 1004 focus events, and SGR mouse input with live terminal modes, and replaces blind sleeps with event-driven quiescence and condition waits.
-* **Fail-closed execution confinement:** Defaults to deny-all for `spawn_session` until the operator explicitly grants commands, arguments, working-directory roots, and environment overrides via CLI flags or TOML `[[allow-commands]]` / `[[deny-commands]]` rules.
-* **Degraded-terminal testing:** Toggle `kitty_graphics`, `kitty_keyboard`, and `color_depth` (`truecolor`, `color256`, `color16`) per server or per session to verify TUI fallback ladders visually.
+* **Rich terminal fidelity:** Renders custom or bundled fallback monospace fonts, 10 built-in or custom TOML color schemes, pixel-exact box-drawing/block/Braille geometry, and 3-layer [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) compositing.
+* **Mode-aware input and waiting:** Sends literal text, bracketed paste, composed [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) keys (`ctrl+enter`, `shift+enter`), DEC 1004 focus events, and SGR mouse events synchronized with live terminal modes, paired with event-driven quiescence and condition waits.
+* **Fail-closed confinement and capability testing:** Defaults to deny-all for `spawn_session` until explicit CLI or TOML `[[allow-commands]]` / `[[deny-commands]]` grants are configured, and lets you toggle `kitty_graphics`, `kitty_keyboard`, and `color_depth` (`truecolor`, `color256`, `color16`) per server or per session to visually test degraded-terminal fallbacks.
 
 ## Installation 📦
 
@@ -63,17 +63,6 @@ cd-constraints = ["/path/to/workspace"]
 [[deny-commands]]
 command = "vim"
 argument-regex = "^(-c|--cmd)$"
-```
-
-When developing against a live MCP client, wrap a local build with `mcp-revolver` so you can rebuild and reload without restarting the client session:
-
-```sh
-mcp-revolver \
-  --build-with 'cargo build --bin intuitor' \
-  --allow-arguments \
-  --allow-envvar-assignment \
-  -- ./target/debug/intuitor \
-  --allow-command --allow-arguments --cd-constraint /path/to/workspace
 ```
 
 All ten MCP tools (`spawn_session`, `list_sessions`, `send_input`, `send_mouse`, `wait_for`, `get_snapshot`, `capture_screenshot`, `resize_terminal`, `close_session`, `help`) use strict `snake_case` parameters and reject unknown fields at runtime. Call `help` with no arguments (or `{"tool": "capture_screenshot"}`) to inspect the complete tool catalog and JSON Schemas.
