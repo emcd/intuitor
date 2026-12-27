@@ -42,6 +42,34 @@ approval_mode = "approve"
 [mcp_servers.context7.tools.resolve_library_id]
 approval_mode = "approve"
 
+[mcp_servers.intuitor]
+command = "mcp-revolver"
+args = [
+  "--build-with", "cargo build --bin intuitor",
+  "--allow-arguments",
+  "--allow-envvar-assignment",
+  "--",
+  "./target/debug/intuitor",
+  "--allow-command",
+  "--allow-arguments",
+  "--cd-constraint", ".",
+  "--allow-envvar-assignment",
+  "--log-level", "info",
+]
+startup_timeout_sec = 60
+
+[mcp_servers.intuitor.tools.help]
+approval_mode = "approve"
+
+[mcp_servers.intuitor.tools.list_sessions]
+approval_mode = "approve"
+
+[mcp_servers.intuitor.tools.get_snapshot]
+approval_mode = "approve"
+
+[mcp_servers.intuitor.tools.capture_screenshot]
+approval_mode = "approve"
+
 [mcp_servers.nb]
 command = "nb-mcp"
 args = ["--notebook", "intuitor", "--no-commit-signing"]
