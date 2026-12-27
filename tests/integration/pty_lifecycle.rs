@@ -466,18 +466,26 @@ async fn unknown_group_visibility_escalates_and_reports_unconfirmed_clearance()
     let mgr =
         SessionManager::with_supervisor(&build_config(&tmp, &[]), sup.clone())
             .expect("manager");
+    let py = r#"
+import os, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(r)
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(30)
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)
+os._exit(0)
+"#;
     let s = mgr
         .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec![
-                "-c".to_string(),
-                // Spawn a TERM-ignoring background member in the same process
-                // group so escalated SIGKILL delivers to a live in-group
-                // process on both Linux and Darwin (Darwin killpg returns
-                // ESRCH on a zombie-only group).
-                "trap '' TERM; sleep 30 </dev/null >/dev/null 2>&1 & exit 0"
-                    .to_string(),
-            ]),
+            command: "python3".to_string(),
+            args: Some(vec!["-c".to_string(), py.to_string()]),
             cwd: None,
             env: None,
             cols: None,
