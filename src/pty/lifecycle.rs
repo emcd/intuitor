@@ -29,7 +29,7 @@ pub struct ChildLifecycleState {
     pub ownership_lost: bool,
 }
 
-/// Structured child/group teardown outcome reported by [`LifecycleOwner`].
+/// Structured child/group teardown outcome reported by [`LifecycleHandle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleTeardownOutcome {
     /// Observed exit status if ever observed.

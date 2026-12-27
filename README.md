@@ -21,17 +21,13 @@ Intuitor runs interactive terminal programs inside owned PTY sessions backed by 
 
 Download a pre-built Linux or macOS binary from the [GitHub Releases](https://github.com/emcd/intuitor/releases) page (no local Zig toolchain required).
 
-To build and install the full server from source via Cargo, ensure [Zig 0.15.x](https://ziglang.org/) is available on `PATH` (required by `libghostty-vt-sys`):
+To build and install the full server from source via Cargo, ensure [Zig 0.15.x](https://ziglang.org/) is available on `PATH` (required by `libghostty-vt-sys`; on macOS, Zig 0.15.2 currently requires Xcode 26.3 or earlier — see the [Usage Guide](https://github.com/emcd/intuitor/blob/master/documentation/usage.md#installation-and-build-notes)):
 
 ```sh
 cargo install intuitor
 ```
 
-The crate also exposes its pure-Rust capture engine (`intuitor::capture`) and configuration modules without Zig when built as a library dependency with `--no-default-features`:
-
-```sh
-cargo add intuitor --no-default-features
-```
+The crate also exposes its pure-Rust capture engine (`intuitor::capture`) and configuration modules as a Zig-free library via `cargo add intuitor --no-default-features` (see the [API Reference](https://docs.rs/intuitor/)).
 
 ## Usage 💡
 
@@ -73,15 +69,20 @@ When developing against a live MCP client, wrap a local build with `mcp-revolver
 
 ```sh
 mcp-revolver \
-  --command target/debug/intuitor \
-  -- --allow-command --allow-arguments --cd-constraint /path/to/workspace
+  --build-with 'cargo build --bin intuitor' \
+  --allow-arguments \
+  --allow-envvar-assignment \
+  -- ./target/debug/intuitor \
+  --allow-command --allow-arguments --cd-constraint /path/to/workspace
 ```
 
 All ten MCP tools (`spawn_session`, `list_sessions`, `send_input`, `send_mouse`, `wait_for`, `get_snapshot`, `capture_screenshot`, `resize_terminal`, `close_session`, `help`) use strict `snake_case` parameters and reject unknown fields at runtime. Call `help` with no arguments (or `{"tool": "capture_screenshot"}`) to inspect the complete tool catalog and JSON Schemas.
 
 ## Documentation 📚
 
+* [Usage Guide](https://github.com/emcd/intuitor/blob/master/documentation/usage.md) — full CLI flags, `intuitor.toml` policy rules, custom `[palette]` color schemes, MCP tool catalog, and build notes
 * [API Reference on docs.rs](https://docs.rs/intuitor/)
+* [Capability Specifications](https://github.com/emcd/intuitor/tree/master/documentation/architecture/openspec/specs)
 * [Subsystem Architecture READMEs](https://github.com/emcd/intuitor/tree/master/src)
 * [Changelog](https://github.com/emcd/intuitor/blob/master/CHANGELOG.md)
 

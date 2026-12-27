@@ -46,7 +46,7 @@ enum ApcDecision {
 /// zlib-compressed (`o=z`) transmissions before expansion.
 ///
 /// Multi-APC chunked (`m=1`..`m=0`) transfers are buffered atomically within
-/// [`MAX_KITTY_CHUNKED_WIRE_BYTES`] and forwarded to `libghostty-vt` ONLY once
+/// `MAX_KITTY_CHUNKED_WIRE_BYTES` and forwarded to `libghostty-vt` ONLY once
 /// the terminal `m=0` chunk passes validation, ensuring a rejected tail never
 /// leaves `libghostty-vt` stuck in a partial chunked transfer state.
 #[derive(Debug)]
