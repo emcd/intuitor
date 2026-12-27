@@ -165,13 +165,13 @@ jobs:
 
       - name: Test (Dev, Zig-Free)
         if: ${{ inputs.cargo-profile == 'dev' }}
-        run: cargo nextest run --no-default-features --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
+        run: cargo nextest run --no-default-features --locked --no-fail-fast --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
 
       - name: Test (Release, Zig-Free)
         if: ${{ inputs.cargo-profile == 'release' }}
         env:
           RUST_BACKTRACE: '1'
-        run: cargo nextest run --no-default-features --release --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
+        run: cargo nextest run --no-default-features --release --locked --no-fail-fast --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
 
       - name: Test Doctests (Dev, Zig-Free)
         if: ${{ inputs.has-library && inputs.cargo-profile == 'dev' }}
@@ -293,13 +293,13 @@ jobs:
 
       - name: Test (Dev, Runtime)
         if: ${{ inputs.cargo-profile == 'dev' }}
-        run: cargo nextest run --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
+        run: cargo nextest run --locked --no-fail-fast --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
 
       - name: Test (Release, Runtime)
         if: ${{ inputs.cargo-profile == 'release' }}
         env:
           RUST_BACKTRACE: '1'
-        run: cargo nextest run --release --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
+        run: cargo nextest run --release --locked --no-fail-fast --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
 
       - name: Test Doctests (Dev, Runtime)
         if: ${{ inputs.has-library && inputs.cargo-profile == 'dev' }}

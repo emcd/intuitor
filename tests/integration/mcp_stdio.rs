@@ -1,139 +1,15 @@
 //! End-to-end stdio JSON-RPC integration tests driving the compiled `intuitor`
 //! binary over real stdin/stdout pipes.
 
-use std::io::{BufRead, BufReader, Write};
+#[path = "mcp_stdio_harness.rs"]
+mod harness;
+
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-struct StdioClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl StdioClient {
-    fn spawn(tmp: &TempDir, extra_args: &[&str]) -> Self {
-        let bin = env!("CARGO_BIN_EXE_intuitor");
-        let mut cmd = Command::new(bin);
-        cmd.arg("--cache-directory")
-            .arg(tmp.path().join("cache"))
-            .arg("--configuration-directory")
-            .arg(tmp.path().join("cfg"))
-            .arg("--log-level")
-            .arg("debug")
-            .args(extra_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn intuitor binary");
-        let stdin = child.stdin.take().expect("stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-            next_id: 1,
-        }
-    }
-
-    fn send_request_async(&mut self, method: &str, params: Value) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&req).expect("encode req");
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        writeln!(stdin, "{line}").expect("write req");
-        stdin.flush().expect("flush");
-        id
-    }
-
-    fn read_response(&mut self) -> Value {
-        let mut resp_line = String::new();
-        let n = self.stdout.read_line(&mut resp_line).expect("read resp");
-        assert!(n > 0, "unexpected EOF waiting for JSON-RPC response");
-        serde_json::from_str(&resp_line)
-            .unwrap_or_else(|e| panic!("non-JSON stdout {resp_line:?}: {e}"))
-    }
-
-    fn send_request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.send_request_async(method, params);
-        let resp = self.read_response();
-        assert_eq!(resp["id"], json!(id));
-        resp
-    }
-
-    fn send_notification(&mut self, method: &str, params: Value) {
-        let note = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&note).expect("encode note");
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        writeln!(stdin, "{line}").expect("write note");
-        stdin.flush().expect("flush");
-    }
-
-    fn initialize(&mut self) -> Value {
-        let init = self.send_request(
-            "initialize",
-            json!({
-                "protocolVersion": "2026-07-28",
-                "capabilities": {},
-                "clientInfo": { "name": "test-client", "version": "0.1.0" }
-            }),
-        );
-        self.send_notification("notifications/initialized", json!({}));
-        init
-    }
-
-    fn call_tool_async(&mut self, name: &str, arguments: Value) -> u64 {
-        self.send_request_async(
-            "tools/call",
-            json!({
-                "name": name,
-                "arguments": arguments,
-            }),
-        )
-    }
-
-    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
-        self.send_request(
-            "tools/call",
-            json!({
-                "name": name,
-                "arguments": arguments,
-            }),
-        )
-    }
-
-    fn close_and_wait(mut self) -> std::process::ExitStatus {
-        drop(self.stdin.take());
-        self.child.wait().expect("wait intuitor exit")
-    }
-}
-
-fn parse_tool_error(resp: &Value) -> Value {
-    let result = &resp["result"];
-    assert_eq!(
-        result["isError"],
-        json!(true),
-        "expected isError=true: {resp}"
-    );
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("content[0].text string");
-    serde_json::from_str(text).expect("structured error json")
-}
+use harness::{StdioClient, parse_tool_error};
 
 #[test]
 fn stdio_discover_before_initialize_and_default_deny_enforced() {
@@ -210,15 +86,44 @@ fn stdio_end_to_end_capture_file_inline_and_oversized_inline_paths() {
     );
     let _ = client.initialize();
 
+    // Verify spawn_session refreshes post-quiescence title via a fast-exiting
+    // child (wakes immediately on exit with drained output, immune to slow CI
+    // startup jitter).
+    let title_spawn = client.call_tool(
+        "spawn_session",
+        json!({
+            "command": "/bin/sh",
+            "args": ["-c", "printf '\\033]2;STDIO_TITLE\\007'"],
+            "cols": 80,
+            "rows": 24,
+            "wait_quiet_ms": 800,
+            "wait_timeout_ms": 4000
+        }),
+    );
+    assert_ne!(
+        title_spawn["result"]["isError"],
+        json!(true),
+        "{title_spawn}"
+    );
+    let title_json: Value = serde_json::from_str(
+        title_spawn["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(title_json["session"]["title"], json!("STDIO_TITLE"));
+    let _ = client.call_tool(
+        "close_session",
+        json!({ "session_id": title_json["session"]["session_id"] }),
+    );
+
     let spawned = client.call_tool(
         "spawn_session",
         json!({
             "command": "/bin/sh",
-            "args": ["-c", "printf '\\033]2;STDIO_TITLE\\007HELLO_STDIO_MCP\\n'; sleep 10"],
+            "args": ["-c", "echo HELLO_STDIO_MCP; sleep 10"],
             "cols": 80,
-            "rows": 24,
-            "wait_quiet_ms": 120,
-            "wait_timeout_ms": 3000
+            "rows": 24
         }),
     );
     assert_ne!(spawned["result"]["isError"], json!(true), "{spawned}");
@@ -226,7 +131,6 @@ fn stdio_end_to_end_capture_file_inline_and_oversized_inline_paths() {
         spawned["result"]["content"][0]["text"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(spawn_json["session"]["title"], json!("STDIO_TITLE"));
     let session_id = spawn_json["session"]["session_id"]
         .as_str()
         .unwrap()
@@ -745,9 +649,11 @@ os._exit(0)
         "stdio wait_for(text) stalled past budget: {text_latency:?}"
     );
 
-    // 2. wait_for(exit, 700ms) MUST observe child exit and return promptly at
-    //    deadline without queuing an unbounded response snapshot on the busy
-    //    worker, preserving matched/exit facts.
+    // 2. wait_for(exit, 700ms) MUST observe child exit and return promptly
+    //    within budget, preserving matched/exit facts. On Linux send_input
+    //    remains blocked in write_pollable past leader exit; on macOS XNU
+    //    revokes the controlling tty on session-leader exit, unblocking
+    //    send_input with EIO concurrently with exit observation.
     let t_exit = Instant::now();
     let wait_exit_id = client.call_tool_async(
         "wait_for",
@@ -757,13 +663,34 @@ os._exit(0)
             "timeout_ms": 700
         }),
     );
-    let exit_resp = client.read_response();
+    let (exit_resp, send_already_returned) = {
+        let first = client.read_response();
+        if first["id"] == json!(wait_exit_id) {
+            (first, false)
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(
+                    first["id"],
+                    json!(send_id),
+                    "unexpected response id before wait_for(exit): {first}"
+                );
+                let second = client.read_response();
+                assert_eq!(second["id"], json!(wait_exit_id));
+                (second, true)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert_eq!(
+                    first["id"],
+                    json!(wait_exit_id),
+                    "wait_for(exit) must return before stalled send_input"
+                );
+                (first, false)
+            }
+        }
+    };
     let exit_latency = t_exit.elapsed();
-    assert_eq!(
-        exit_resp["id"],
-        json!(wait_exit_id),
-        "wait_for(exit) must return before stalled send_input"
-    );
     assert_ne!(exit_resp["result"]["isError"], json!(true), "{exit_resp}");
     let exit_body: Value = serde_json::from_str(
         exit_resp["result"]["content"][0]["text"].as_str().unwrap(),
@@ -772,23 +699,29 @@ os._exit(0)
     assert_eq!(exit_body["matched"], json!(true));
     assert_eq!(exit_body["alive"], json!(false));
     assert_eq!(exit_body["exit_status"], json!(0));
-    assert_eq!(
-        exit_body["snapshot_omitted_reason"],
-        json!("wait_deadline_exhausted")
-    );
+    if !send_already_returned {
+        assert_eq!(
+            exit_body["snapshot_omitted_reason"],
+            json!("wait_deadline_exhausted")
+        );
+    }
     assert!(
         exit_latency < Duration::from_millis(900),
         "stdio wait_for(exit) stalled past budget: {exit_latency:?}"
     );
 
     // 3. Close session (cancelling write_pollable immediately) and collect
-    //    both remaining responses by ID.
+    //    any remaining responses by ID.
     let close_id = client.call_tool_async(
         "close_session",
         json!({ "session_id": sid, "signal": "SIGKILL" }),
     );
     let mut seen = HashSet::new();
-    for _ in 0..2 {
+    if send_already_returned {
+        seen.insert(send_id);
+    }
+    let remaining = if send_already_returned { 1 } else { 2 };
+    for _ in 0..remaining {
         let resp = client.read_response();
         seen.insert(resp["id"].as_u64().expect("numeric id"));
     }

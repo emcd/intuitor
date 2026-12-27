@@ -658,7 +658,9 @@ fn clear_environment_and_envvar_regex_key_only_validation() {
     assert!(matches!(err, ConfinementError::InvalidParameter(_)));
 }
 
-#[cfg(unix)]
+// macOS APFS enforces valid UTF-8 filenames in the kernel (`EILSEQ`), so
+// non-UTF-8 paths cannot be materialized on disk there.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_canonical_executable_fails_closed() {
     use std::ffi::OsStr;

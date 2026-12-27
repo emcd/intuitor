@@ -20,9 +20,6 @@ use intuitor::pty::platform::unix::{
     UnixSpawnOutcome, classify_error_pipe_handoff, classify_proc_dir,
     open_owned_pty, spawn_direct_unix, spawn_direct_unix_with_mode,
 };
-use intuitor::pty::worker::{
-    TimedThread, WorkerMailbox, spawn_pty_reader_thread,
-};
 use intuitor::pty::{
     CaptureRequest, GroupState, ImageDelivery, ProcessSupervisor, PtyError,
     PtyRuntime, PtySize, ReapProbe, SessionManager, SignalKind, SpawnRequest,
@@ -62,7 +59,11 @@ fn make_non_cloexec_pipe() -> (OwnedFd, OwnedFd) {
 }
 
 fn which_python3() -> std::path::PathBuf {
-    for candidate in ["/usr/bin/python3", "/usr/local/bin/python3"] {
+    for candidate in [
+        "/usr/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    ] {
         let p = std::path::PathBuf::from(candidate);
         if p.exists() {
             return p;
@@ -470,15 +471,12 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
             }
             Ok(out)
         }
-        fn spawn_reader_thread(
+        fn spawn_lifecycle_thread(
             &self,
-            label: &str,
-            reader_fd: OwnedFd,
-            cancel: Arc<CancelPipe>,
-            mailbox: Arc<WorkerMailbox>,
-        ) -> std::io::Result<TimedThread> {
-            let t =
-                spawn_pty_reader_thread(label, reader_fd, cancel, mailbox)?;
+            name: String,
+            body: Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>> {
+            let h = std::thread::Builder::new().name(name).spawn(body)?;
             {
                 let (lock, cvar) = &*self.reached;
                 *lock.lock().unwrap() = true;
@@ -489,7 +487,7 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
             while !*g {
                 g = cvar.wait(g).unwrap();
             }
-            Ok(t)
+            Ok(h)
         }
     }
 
@@ -689,9 +687,15 @@ fn inherited_fd_above_lowered_nofile_is_closed_or_refused_in_isolated_process()
         unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut rlim) },
         0
     );
+    // On macOS, getrlimit(RLIMIT_NOFILE) may report RLIM_INFINITY for rlim_max
+    // while setrlimit rejects RLIM_INFINITY with EINVAL; clamp safely.
+    #[cfg(target_os = "macos")]
+    let max_limit = rlim.rlim_max.min(10_240);
+    #[cfg(not(target_os = "macos"))]
+    let max_limit = rlim.rlim_max;
     let lowered = libc::rlimit {
-        rlim_cur: SOFT_LIMIT.min(rlim.rlim_max),
-        rlim_max: rlim.rlim_max,
+        rlim_cur: SOFT_LIMIT.min(max_limit),
+        rlim_max: max_limit,
     };
     assert_eq!(
         unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lowered) },

@@ -2,7 +2,7 @@
 //! result-transfer orchestration for [`SessionManager::spawn_session`].
 
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,14 +21,14 @@ use super::manager::{
     SessionRegistry,
 };
 use super::manager_teardown::{
-    DeferredCleanup, abort_vt_and_reclaim, cleanup_child_and_helpers,
-    cleanup_child_and_helpers_inline, close_session_blocking,
+    DeferredCleanup, SessionClaim, abort_vt_and_reclaim,
+    cleanup_child_and_helpers, cleanup_child_and_helpers_inline,
     teardown_unpublished_entry,
 };
 use super::platform::unix::{
     CancelPipe, UnixLaunchSpec, UnixSpawnOutcome, open_owned_pty,
 };
-use super::platform::{ChildExitStatus, PtyRuntime, PtySize, SignalKind};
+use super::platform::{ChildExitStatus, PtyRuntime, PtySize};
 use super::slots::{SessionSlotPermit, SlotBucket};
 use super::types::{
     DEFAULT_COLS, DEFAULT_ROWS, SessionSummary, SpawnRequest,
@@ -80,72 +80,6 @@ impl Drop for PendingLaunchGuard {
         if let Ok(mut finished) = lock.lock() {
             *finished = true;
             cvar.notify_all();
-        }
-    }
-}
-
-/// Ensures an already-published session whose `oneshot` result is dropped
-/// unread during caller cancellation is immediately removed and torn down,
-/// falling back to inline teardown if helper thread creation fails.
-struct SessionClaim {
-    session_id: Uuid,
-    registry: Arc<Mutex<SessionRegistry>>,
-    shutdown_timeout_ms: u64,
-    claimed: AtomicBool,
-}
-
-impl SessionClaim {
-    fn mark_claimed(&self) {
-        self.claimed.store(true, Ordering::Release);
-    }
-}
-
-impl Drop for SessionClaim {
-    fn drop(&mut self) {
-        if self.claimed.load(Ordering::Acquire) {
-            return;
-        }
-        let (removed, shared_deadline) = match self.registry.lock() {
-            Ok(mut reg) => {
-                (reg.sessions.remove(&self.session_id), reg.shutdown_deadline)
-            },
-            Err(_) => (None, None),
-        };
-        if let Some(entry) = removed {
-            if let Ok(mut guard) = entry.permit.lock()
-                && let Some(p) = guard.as_mut()
-            {
-                p.transition(SlotBucket::Closing);
-            }
-            let deadline = shared_deadline.unwrap_or_else(|| {
-                Instant::now()
-                    + Duration::from_millis(self.shutdown_timeout_ms)
-            });
-            let entry_for_thread = Arc::clone(&entry);
-            let spawned = std::thread::Builder::new()
-                .name("intuitor-abort-claim".to_string())
-                .spawn(move || {
-                    let (_, deferred) = close_session_blocking(
-                        entry_for_thread,
-                        SignalKind::SigKill,
-                        deadline,
-                    );
-                    if let Some(cleanup) = deferred {
-                        cleanup.finish();
-                    }
-                });
-            if spawned.is_err() {
-                // Fall back to inline teardown so child and permit are
-                // never stranded when thread creation fails.
-                let (_, deferred) = close_session_blocking(
-                    entry,
-                    SignalKind::SigKill,
-                    deadline,
-                );
-                if let Some(cleanup) = deferred {
-                    cleanup.finish();
-                }
-            }
         }
     }
 }
@@ -397,8 +331,54 @@ fn run_blocking_spawn(
 
     if is_cancelled(&delivery, &registry) {
         let dl = effective_cleanup_deadline(&registry, shutdown_timeout_ms);
-        let def =
-            abort_vt_and_reclaim(&cancel, &mailbox, &vt_thread, permit, dl);
+        let def = abort_vt_and_reclaim(
+            &cancel, &mailbox, None, &vt_thread, permit, dl,
+        );
+        return (Err(cancelled_error()), def);
+    }
+
+    // Start the PTY reader thread BEFORE forking the child so master reads are
+    // actively draining before a fast-exiting child closes the final slave fd
+    // (critical on macOS/Darwin where pts_close flushes unread output queues).
+    let reader_thread = match runtime.spawn_reader_thread(
+        &short_label,
+        owned_pty.reader_fd,
+        Arc::clone(&cancel),
+        Arc::clone(&mailbox),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            drop(owned_pty.slave_fd);
+            drop(owned_pty.master_fd);
+            let dl =
+                effective_cleanup_deadline(&registry, shutdown_timeout_ms);
+            let def = abort_vt_and_reclaim(
+                &cancel, &mailbox, None, &vt_thread, permit, dl,
+            );
+            return (
+                Err(PtyError::SpawnFailed {
+                    reason: format!("spawn reader thread failed: {err}"),
+                    phase: Some("reader_thread".to_string()),
+                    errno: err.raw_os_error(),
+                    signal: None,
+                }),
+                def,
+            );
+        },
+    };
+
+    if is_cancelled(&delivery, &registry) {
+        drop(owned_pty.slave_fd);
+        drop(owned_pty.master_fd);
+        let dl = effective_cleanup_deadline(&registry, shutdown_timeout_ms);
+        let def = abort_vt_and_reclaim(
+            &cancel,
+            &mailbox,
+            Some(&reader_thread),
+            &vt_thread,
+            permit,
+            dl,
+        );
         return (Err(cancelled_error()), def);
     }
 
@@ -425,10 +405,16 @@ fn run_blocking_spawn(
             verified_group,
         }) => (pid, Some(exit_status), verified_group.then_some(pid)),
         Ok(UnixSpawnOutcome::ExecFailed { phase, errno }) => {
+            drop(owned_pty.master_fd);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
-                &cancel, &mailbox, &vt_thread, permit, dl,
+                &cancel,
+                &mailbox,
+                Some(&reader_thread),
+                &vt_thread,
+                permit,
+                dl,
             );
             return (
                 Err(PtyError::SpawnFailed {
@@ -443,12 +429,16 @@ fn run_blocking_spawn(
         Ok(UnixSpawnOutcome::OwnershipLostAtHandoff { reason }) => {
             // Terminal numeric authority loss: NEVER issue any further
             // waitid/waitpid/kill/killpg on this PID/PGID.
-            drop(owned_pty.reader_fd);
             drop(owned_pty.master_fd);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
-                &cancel, &mailbox, &vt_thread, permit, dl,
+                &cancel,
+                &mailbox,
+                Some(&reader_thread),
+                &vt_thread,
+                permit,
+                dl,
             );
             return (
                 Err(PtyError::SpawnFailed {
@@ -474,11 +464,11 @@ fn run_blocking_spawn(
                     code: None,
                     signal: Some(signal),
                 }),
-                Some(owned_pty.reader_fd),
+                None,
                 owned_pty.master_fd,
                 &cancel,
                 &mailbox,
-                None,
+                Some(&reader_thread),
                 &vt_thread,
                 supervisor,
                 &*runtime,
@@ -506,11 +496,11 @@ fn run_blocking_spawn(
                 pid,
                 verified_group.then_some(pid),
                 None,
-                Some(owned_pty.reader_fd),
+                None,
                 owned_pty.master_fd,
                 &cancel,
                 &mailbox,
-                None,
+                Some(&reader_thread),
                 &vt_thread,
                 supervisor,
                 &*runtime,
@@ -528,10 +518,16 @@ fn run_blocking_spawn(
             );
         },
         Err(io_err) => {
+            drop(owned_pty.master_fd);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
-                &cancel, &mailbox, &vt_thread, permit, dl,
+                &cancel,
+                &mailbox,
+                Some(&reader_thread),
+                &vt_thread,
+                permit,
+                dl,
             );
             return (
                 Err(PtyError::SpawnFailed {
@@ -551,11 +547,11 @@ fn run_blocking_spawn(
             child_pid,
             verified_pgid,
             initial_exit,
-            Some(owned_pty.reader_fd),
+            None,
             owned_pty.master_fd,
             &cancel,
             &mailbox,
-            None,
+            Some(&reader_thread),
             &vt_thread,
             supervisor,
             &*runtime,
@@ -564,43 +560,6 @@ fn run_blocking_spawn(
         );
         return (Err(cancelled_error()), def);
     }
-
-    let reader_thread = match runtime.spawn_reader_thread(
-        &short_label,
-        owned_pty.reader_fd,
-        Arc::clone(&cancel),
-        Arc::clone(&mailbox),
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            let dl =
-                effective_cleanup_deadline(&registry, shutdown_timeout_ms);
-            let def = cleanup_child_and_helpers(
-                child_pid,
-                verified_pgid,
-                initial_exit,
-                None,
-                owned_pty.master_fd,
-                &cancel,
-                &mailbox,
-                None,
-                &vt_thread,
-                supervisor,
-                &*runtime,
-                dl,
-                permit,
-            );
-            return (
-                Err(PtyError::SpawnFailed {
-                    reason: format!("spawn reader thread failed: {err}"),
-                    phase: Some("reader_thread".to_string()),
-                    errno: err.raw_os_error(),
-                    signal: None,
-                }),
-                def,
-            );
-        },
-    };
 
     if initial_exit.is_some() {
         permit.transition(SlotBucket::ExitedRetained);
@@ -773,12 +732,7 @@ fn run_blocking_spawn(
     drop(deliv_guard);
     drop(reg_guard);
 
-    let claim = SessionClaim {
-        session_id,
-        registry,
-        shutdown_timeout_ms,
-        claimed: AtomicBool::new(false),
-    };
+    let claim = SessionClaim::new(session_id, registry, shutdown_timeout_ms);
     (Ok((summary, claim)), None)
 }
 

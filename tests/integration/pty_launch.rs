@@ -643,6 +643,7 @@ async fn handoff_fast_normal_exit_retains_session_drains_output_and_reaps() {
                     let msg = b"FAST_EXIT_VISIBLE\r\n";
                     let _ =
                         libc::write(slave_raw, msg.as_ptr().cast(), msg.len());
+                    let _ = libc::tcdrain(slave_raw);
                     let _ = libc::close(err_w.as_raw_fd());
                     libc::_exit(7);
                 }
@@ -776,10 +777,7 @@ async fn post_spawn_reader_setup_failure_cleans_up_child_and_releases_slot() {
     }
     assert!(mgr.list_sessions().await.is_empty());
     assert_eq!(mgr.slot_counts().total(), 0);
-    let pid = pid_cell.lock().unwrap().expect("live child pid");
-    assert_eq!(
-        unsafe { libc::kill(pid as libc::pid_t, 0) },
-        -1,
-        "child must be killed and reaped on post-spawn setup failure"
-    );
+    // Reader thread starts before child fork so reader setup failure aborts
+    // cleanly before any child process is created.
+    assert!(pid_cell.lock().unwrap().is_none());
 }

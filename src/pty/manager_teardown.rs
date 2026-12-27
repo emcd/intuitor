@@ -2,17 +2,19 @@
 //! [`SessionManager`].
 
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use super::lifecycle::{
     ChildLifecycleState, LifecycleHandle, LifecycleTeardownOutcome,
     execute_bounded_teardown_inline, finish_reap_loop_inline,
     wait_all_done_signals,
 };
-use super::manager::SessionEntry;
+use super::manager::{SessionEntry, SessionRegistry};
 use super::platform::unix::CancelPipe;
 use super::platform::{
     ChildExitStatus, GroupClearance, ProcessSupervisor, PtyRuntime, SignalKind,
@@ -20,6 +22,83 @@ use super::platform::{
 use super::slots::{SessionSlotPermit, SlotBucket};
 use super::types::CloseOutcome;
 use super::worker::{TimedThread, WorkerMailbox};
+
+/// Ensures an already-published session whose `oneshot` result is dropped
+/// unread during caller cancellation is immediately removed and torn down,
+/// falling back to inline teardown if helper thread creation fails.
+pub(super) struct SessionClaim {
+    session_id: Uuid,
+    registry: Arc<Mutex<SessionRegistry>>,
+    shutdown_timeout_ms: u64,
+    claimed: AtomicBool,
+}
+
+impl SessionClaim {
+    pub(super) fn new(
+        session_id: Uuid,
+        registry: Arc<Mutex<SessionRegistry>>,
+        shutdown_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            session_id,
+            registry,
+            shutdown_timeout_ms,
+            claimed: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn mark_claimed(&self) {
+        self.claimed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        if self.claimed.load(Ordering::Acquire) {
+            return;
+        }
+        let (removed, shared_deadline) = match self.registry.lock() {
+            Ok(mut reg) => {
+                (reg.sessions.remove(&self.session_id), reg.shutdown_deadline)
+            },
+            Err(_) => (None, None),
+        };
+        if let Some(entry) = removed {
+            if let Ok(mut guard) = entry.permit.lock()
+                && let Some(p) = guard.as_mut()
+            {
+                p.transition(SlotBucket::Closing);
+            }
+            let deadline = shared_deadline.unwrap_or_else(|| {
+                Instant::now()
+                    + Duration::from_millis(self.shutdown_timeout_ms)
+            });
+            let entry_for_thread = Arc::clone(&entry);
+            let spawned = std::thread::Builder::new()
+                .name("intuitor-abort-claim".to_string())
+                .spawn(move || {
+                    let (_, deferred) = close_session_blocking(
+                        entry_for_thread,
+                        SignalKind::SigKill,
+                        deadline,
+                    );
+                    if let Some(cleanup) = deferred {
+                        cleanup.finish();
+                    }
+                });
+            if spawned.is_err() {
+                let (_, deferred) = close_session_blocking(
+                    entry,
+                    SignalKind::SigKill,
+                    deadline,
+                );
+                if let Some(cleanup) = deferred {
+                    cleanup.finish();
+                }
+            }
+        }
+    }
+}
 
 struct UnreapedChild {
     pid: u32,
@@ -170,6 +249,7 @@ pub(super) fn teardown_unpublished_entry(
 pub(super) fn abort_vt_and_reclaim(
     cancel: &CancelPipe,
     mailbox: &WorkerMailbox,
+    reader_thread: Option<&TimedThread>,
     vt_thread: &TimedThread,
     mut permit: SessionSlotPermit,
     deadline: Instant,
@@ -177,7 +257,16 @@ pub(super) fn abort_vt_and_reclaim(
     cancel.trigger();
     mailbox.cancel_pty_input();
     mailbox.request_shutdown();
-    if vt_thread.join_until(deadline) {
+    let reader_joined = reader_thread.is_none_or(|rt| rt.join_until(deadline));
+    let vt_joined = vt_thread.join_until(deadline);
+    let mut waits = Vec::new();
+    if !reader_joined && let Some(rt) = reader_thread {
+        waits.push(rt.done_signal());
+    }
+    if !vt_joined {
+        waits.push(vt_thread.done_signal());
+    }
+    if waits.is_empty() {
         drop(permit);
         None
     } else {
@@ -185,7 +274,7 @@ pub(super) fn abort_vt_and_reclaim(
         Some(DeferredCleanup {
             permit,
             unreaped_child: None,
-            helper_waits: vec![vt_thread.done_signal()],
+            helper_waits: waits,
         })
     }
 }
