@@ -53,7 +53,7 @@ jobs:
           echo "platforms=${validated}" >>${GITHUB_OUTPUT}
           echo "cargo-profile=${profile}" >>${GITHUB_OUTPUT}
 
-  lint-no-default-features:
+  verify-no-default-features:
     needs: [validate]
     strategy:
       fail-fast: false
@@ -78,8 +78,11 @@ jobs:
         run: rustup target add "${TARGET_TRIPLE}"
         shell: bash
 
-      - name: Install linecheck
-        run: cargo install linecheck --version 1.2.1 --locked
+      - name: Install linecheck and nextest
+        run: |
+          cargo install linecheck --version 1.2.1 --locked
+          cargo install cargo-nextest --version 0.9.146 --locked
+        shell: bash
 
       - name: Generate Lockfile If Missing
         run: test -f Cargo.lock || cargo generate-lockfile
@@ -94,35 +97,6 @@ jobs:
       - name: Check Line Counts
         run: linecheck --config .auxiliary/configuration/linecheck.yaml src tests
 
-  build-no-default-features:
-    needs: [validate, lint-no-default-features]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.validate.outputs.platforms) }}
-    runs-on: ${{ matrix.platform.runner }}
-    permissions:
-      contents: read
-    steps:
-
-      - name: Check Out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set Up Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Add Target
-        env:
-          TARGET_TRIPLE: ${{ matrix.platform.target }}
-        run: rustup target add "${TARGET_TRIPLE}"
-        shell: bash
-
-      - name: Generate Lockfile If Missing
-        run: test -f Cargo.lock || cargo generate-lockfile
-        shell: bash
-
       - name: Build (Dev, Zig-Free)
         if: ${{ inputs.cargo-profile == 'dev' }}
         run: cargo build --locked --all-targets --no-default-features
@@ -130,38 +104,6 @@ jobs:
       - name: Build (Release, Zig-Free)
         if: ${{ inputs.cargo-profile == 'release' }}
         run: cargo build --release --locked --all-targets --no-default-features
-
-  test-no-default-features:
-    needs: [validate, build-no-default-features]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.validate.outputs.platforms) }}
-    runs-on: ${{ matrix.platform.runner }}
-    permissions:
-      contents: read
-    steps:
-
-      - name: Check Out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set Up Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Add Target
-        env:
-          TARGET_TRIPLE: ${{ matrix.platform.target }}
-        run: rustup target add "${TARGET_TRIPLE}"
-        shell: bash
-
-      - name: Install nextest
-        run: cargo install cargo-nextest --version 0.9.146 --locked
-
-      - name: Generate Lockfile If Missing
-        run: test -f Cargo.lock || cargo generate-lockfile
-        shell: bash
 
       - name: Test (Dev, Zig-Free)
         if: ${{ inputs.cargo-profile == 'dev' }}
@@ -181,83 +123,8 @@ jobs:
         if: ${{ inputs.has-library && inputs.cargo-profile == 'release' }}
         run: cargo test --doc --no-default-features --release --locked
 
-  lint-runtime:
+  verify-runtime:
     needs: [validate]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.validate.outputs.platforms) }}
-    runs-on: ${{ matrix.platform.runner }}
-    permissions:
-      contents: read
-    steps:
-
-      - name: Check Out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set Up Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set Up Build Environment
-        uses: ./.github/actions/setup-build-env
-
-      - name: Add Target
-        env:
-          TARGET_TRIPLE: ${{ matrix.platform.target }}
-        run: rustup target add "${TARGET_TRIPLE}"
-        shell: bash
-
-      - name: Generate Lockfile If Missing
-        run: test -f Cargo.lock || cargo generate-lockfile
-        shell: bash
-
-      - name: Lint (Clippy, Runtime)
-        run: cargo clippy --all-targets -- -D warnings
-
-  build-runtime:
-    needs: [validate, lint-runtime]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.validate.outputs.platforms) }}
-    runs-on: ${{ matrix.platform.runner }}
-    permissions:
-      contents: read
-    steps:
-
-      - name: Check Out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set Up Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set Up Build Environment
-        uses: ./.github/actions/setup-build-env
-
-      - name: Add Target
-        env:
-          TARGET_TRIPLE: ${{ matrix.platform.target }}
-        run: rustup target add "${TARGET_TRIPLE}"
-        shell: bash
-
-      - name: Generate Lockfile If Missing
-        run: test -f Cargo.lock || cargo generate-lockfile
-        shell: bash
-
-      - name: Build (Dev, Runtime)
-        if: ${{ inputs.cargo-profile == 'dev' }}
-        run: cargo build --locked --all-targets
-
-      - name: Build (Release, Runtime)
-        if: ${{ inputs.cargo-profile == 'release' }}
-        run: cargo build --release --locked --all-targets
-
-  test-runtime:
-    needs: [validate, build-runtime]
     strategy:
       fail-fast: false
       matrix:
@@ -290,6 +157,17 @@ jobs:
       - name: Generate Lockfile If Missing
         run: test -f Cargo.lock || cargo generate-lockfile
         shell: bash
+
+      - name: Lint (Clippy, Runtime)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build (Dev, Runtime)
+        if: ${{ inputs.cargo-profile == 'dev' }}
+        run: cargo build --locked --all-targets
+
+      - name: Build (Release, Runtime)
+        if: ${{ inputs.cargo-profile == 'release' }}
+        run: cargo build --release --locked --all-targets
 
       - name: Test (Dev, Runtime)
         if: ${{ inputs.cargo-profile == 'dev' }}
