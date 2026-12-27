@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
+### Changed
+
+- Refine the top-level `README.md` framing to focus on headless terminal control, explain the benefits of deterministic software rendering, link the Kitty graphics and keyboard protocol specifications, and move the `mcp-revolver` development proxy configuration into `documentation/usage.md`.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added
