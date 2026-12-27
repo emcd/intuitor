@@ -179,28 +179,27 @@ Intuitor exposes 10 tools over MCP stdio (`rmcp` 3.x). All Intuitor tool names, 
 - `crop`: optional `{ "col", "row", "cols", "rows" }` cell rectangle to zoom into a focused UI region without transferring the full screen.
 - `since_frame_hash` + `skip_if_unchanged: true`: compares against the canonical full-viewport `frame_hash` (covering text, styles, effective colors, cursor, and Kitty placements). When matched in the 16-entry retained baseline ring, `dirty_rows` reports the exact changed row indices; when unchanged, image encoding and disk writes are skipped.
 
-### Live Development with `mcp-revolver`
+### MCP Client Configuration
 
-When iterating on Intuitor locally behind an MCP client, wrap `./target/debug/intuitor` with [`mcp-revolver`](https://github.com/emcd/mcp-revolver) (a restartable stdio MCP proxy) so you can rebuild and reload the server via `restart_server` without restarting the client session:
+Configure your MCP client to launch `intuitor` directly over stdio with explicit confinement boundaries tailored to your workspace:
 
 ```json
 {
   "mcpServers": {
     "intuitor": {
-      "command": "mcp-revolver",
+      "command": "intuitor",
       "args": [
-        "--build-with", "cargo build --bin intuitor",
+        "-C", "/path/to/workspace",
+        "--cd-constraint", "/path/to/workspace",
+        "--command-regex", "^(cargo|pytest|sh)$",
         "--allow-arguments",
-        "--allow-envvar-assignment",
-        "--",
-        "./target/debug/intuitor",
-        "--allow-command",
-        "--allow-arguments",
-        "--cd-constraint", ".",
-        "--allow-envvar-assignment",
-        "--log-level", "info"
+        "--clear-environment",
+        "--inherit-envvar", "PATH",
+        "--inherit-envvar", "HOME"
       ]
     }
   }
 }
 ```
+
+For contributors hacking on Intuitor itself, see the [Maintainer Guide](maintainer.md) for local rebuild-and-reload workflows.
