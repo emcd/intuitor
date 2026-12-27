@@ -248,7 +248,8 @@ fn stdio_rejects_invalid_wait_params_before_mutations_and_cleans_up_capture_fail
     let bad_spawn = client.call_tool(
         "spawn_session",
         json!({
-            "command": "/bin/true",
+            "command": "/bin/sh",
+            "args": ["-c", "exit 0"],
             "wait_quiet_ms": 10,
             "wait_timeout_ms": 60001
         }),

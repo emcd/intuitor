@@ -4,7 +4,6 @@
 //! raster budget refusal without losing the session.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use base64::Engine;
 use clap::Parser;
@@ -73,7 +72,7 @@ import os, sys, tty, termios, select
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
 tty.setraw(fd)
-def read_seq(timeout=2.0):
+def read_seq(timeout=4.0):
     r, _, _ = select.select([fd], [], [], timeout)
     if not r: return b""
     buf = os.read(fd, 256)
@@ -144,21 +143,69 @@ finally:
     mgr.send_keys(s.session_id, &["ctrl+enter".to_string()])
         .await
         .expect("ctrl+enter");
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        mgr.wait_for(
+            s.session_id,
+            WaitCondition::Text {
+                needle: "CTRL_ENTER=".to_string(),
+            },
+            4_000,
+            None,
+        )
+        .await
+        .expect("wait ctrl_enter")
+        .matched
+    );
     mgr.send_keys(s.session_id, &["shift+enter".to_string()])
         .await
         .expect("shift+enter");
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        mgr.wait_for(
+            s.session_id,
+            WaitCondition::Text {
+                needle: "SHIFT_ENTER=".to_string(),
+            },
+            4_000,
+            None,
+        )
+        .await
+        .expect("wait shift_enter")
+        .matched
+    );
     mgr.send_text(s.session_id, "hi".to_string(), true)
         .await
         .expect("paste");
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        mgr.wait_for(
+            s.session_id,
+            WaitCondition::Text {
+                needle: "PASTE=".to_string(),
+            },
+            4_000,
+            None,
+        )
+        .await
+        .expect("wait paste")
+        .matched
+    );
     let focus_bytes = mgr
         .send_focus(s.session_id, FocusDirection::Gained)
         .await
         .expect("focus");
     assert_eq!(focus_bytes, 3);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        mgr.wait_for(
+            s.session_id,
+            WaitCondition::Text {
+                needle: "FOCUS=".to_string(),
+            },
+            4_000,
+            None,
+        )
+        .await
+        .expect("wait focus")
+        .matched
+    );
     mgr.send_mouse(
         s.session_id,
         MouseActionKind::Press,

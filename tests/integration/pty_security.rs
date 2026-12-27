@@ -418,8 +418,8 @@ async fn handoff_echild_ownership_loss_performs_zero_further_pid_or_pgid_ops()
 
     let err = mgr
         .spawn_session(SpawnRequest {
-            command: "/bin/true".to_string(),
-            args: None,
+            command: "/bin/sh".to_string(),
+            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
             cwd: None,
             env: None,
             cols: None,
@@ -562,8 +562,8 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
 
     let late = mgr
         .spawn_session(SpawnRequest {
-            command: "/bin/true".to_string(),
-            args: None,
+            command: "/bin/sh".to_string(),
+            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
             cwd: None,
             env: None,
             cols: None,

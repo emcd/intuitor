@@ -652,18 +652,24 @@ os._exit(0)
     assert!(!w_exit.alive);
     assert_eq!(w_exit.exit_status, Some(0));
     assert!(
-        !w_exit.quiesced,
-        "post-exit drain must time out at deadline while worker is busy"
-    );
-    assert!(
         t3.elapsed() < Duration::from_millis(900),
         "wait_for(exit) + bounded drain exceeded budget: {:?}",
         t3.elapsed()
     );
-    assert!(
-        !flood_task.is_finished(),
-        "VT worker must still be busy until close cancels write_pollable"
-    );
+    // On Darwin XNU, session-leader exit revokes the controlling tty and
+    // unblocks pending master writes with EIO even while a forked descendant
+    // retains the slave fd, freeing the worker before post-exit drain expires.
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            !w_exit.quiesced,
+            "post-exit drain must time out at deadline while worker is busy"
+        );
+        assert!(
+            !flood_task.is_finished(),
+            "VT worker must still be busy until close cancels write_pollable"
+        );
+    }
 
     let close = mgr
         .close_session(s.session_id, SignalKind::SigKill, Some(500))

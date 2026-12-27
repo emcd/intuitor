@@ -469,7 +469,15 @@ async fn unknown_group_visibility_escalates_and_reports_unconfirmed_clearance()
     let s = mgr
         .spawn_session(SpawnRequest {
             command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
+            args: Some(vec![
+                "-c".to_string(),
+                // Spawn a TERM-ignoring background member in the same process
+                // group so escalated SIGKILL delivers to a live in-group
+                // process on both Linux and Darwin (Darwin killpg returns
+                // ESRCH on a zombie-only group).
+                "trap '' TERM; sleep 30 </dev/null >/dev/null 2>&1 & exit 0"
+                    .to_string(),
+            ]),
             cwd: None,
             env: None,
             cols: None,
