@@ -14,6 +14,28 @@ use super::worker::{
     WorkerSnapshot,
 };
 
+const POST_EXIT_EOF_WINDOW: Duration = Duration::from_millis(200);
+
+async fn await_bounded_eof_opportunity(
+    act_rx: &mut watch::Receiver<VtActivityState>,
+    flush_deadline: Instant,
+) {
+    while !act_rx.borrow().output_eof {
+        if Instant::now() >= flush_deadline {
+            break;
+        }
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(flush_deadline),
+            act_rx.changed(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {},
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+}
+
 pub(super) async fn wait_for_quiescence_loop(
     mailbox: &WorkerMailbox,
     act_rx: &mut watch::Receiver<VtActivityState>,
@@ -23,6 +45,9 @@ pub(super) async fn wait_for_quiescence_loop(
 ) -> bool {
     loop {
         if !life_rx.borrow().alive {
+            let eof_deadline = deadline
+                .min(Instant::now() + quiet_window.min(POST_EXIT_EOF_WINDOW));
+            await_bounded_eof_opportunity(act_rx, eof_deadline).await;
             return drain_accepted_output_until(mailbox, deadline)
                 .await
                 .ok()
@@ -58,6 +83,10 @@ pub(super) async fn wait_for_quiescence_loop(
                     return true;
                 }
                 if !life_rx.borrow().alive {
+                    let eof_deadline = deadline.min(
+                        Instant::now() + quiet_window.min(POST_EXIT_EOF_WINDOW),
+                    );
+                    await_bounded_eof_opportunity(act_rx, eof_deadline).await;
                     return drain_accepted_output_until(mailbox, deadline)
                         .await
                         .ok()
@@ -114,6 +143,9 @@ where
             return Ok(true);
         }
         if !life_rx.borrow().alive {
+            let eof_deadline =
+                deadline.min(Instant::now() + POST_EXIT_EOF_WINDOW);
+            await_bounded_eof_opportunity(act_rx, eof_deadline).await;
             let _ = drain_accepted_output_until(mailbox, deadline).await;
             let Some((final_text, final_hash)) =
                 inspect_text_and_hash_until(mailbox, deadline).await?
