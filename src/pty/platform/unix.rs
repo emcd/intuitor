@@ -574,7 +574,6 @@ pub fn from_unix_spawn_outcome(out: UnixSpawnOutcome) -> super::SpawnOutcome {
             super::SpawnOutcome::ExecFailed {
                 phase,
                 os_error: Some(errno),
-                pending_waits: Vec::new(),
             }
         },
         UnixSpawnOutcome::OwnershipLostAtHandoff { reason } => {

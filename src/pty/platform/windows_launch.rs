@@ -1,8 +1,8 @@
 //! Qualified direct Win32 ConPTY `CreateProcessW` launch with atomic
 //! `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` + `PROC_THREAD_ATTRIBUTE_JOB_LIST`
 //! attachment, CRT-escaped command line, sorted UTF-16 environment block,
-//! serialized pre-resume cancellation barrier, and confirmed termination
-//! cleanup.
+//! pre-reserved unresumed-termination cleanup thread, serialized pre-resume
+//! cancellation barrier, and positive termination confirmation.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -14,7 +14,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -23,7 +25,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
     PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -32,7 +34,9 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::configuration::confinement_win::is_native_pe_executable;
 
-use super::super::{LaunchDelivery, LaunchSpec, PlatformCancel, SpawnOutcome};
+use super::super::{
+    LaunchDelivery, LaunchSpec, LiveWorkGuard, PlatformCancel, SpawnOutcome,
+};
 use super::io_ops::WinHandle;
 use super::supervisor::WindowsProcessSupervisor;
 use super::{WindowsFaultHooks, WindowsPtyShared, WindowsPtyWriter};
@@ -214,21 +218,147 @@ impl Drop for AttrListGuard {
     }
 }
 
+enum TermReaperCmd {
+    Idle,
+    Confirm {
+        h_process: WinHandle,
+        job: WinHandle,
+        work_guard: LiveWorkGuard,
+        hooks: Option<Arc<WindowsFaultHooks>>,
+    },
+    Disarm,
+}
+
+/// Pre-reserved unresumed-child termination confirmation worker spawned BEFORE
+/// `CreateProcessW`. Eliminates post-create thread-spawn failures and inline
+/// `INFINITE` waits: if bounded confirmation misses the deadline, handoff is
+/// O(1) infallible and retains `(h_process, job, work_guard)` until positive
+/// `WAIT_OBJECT_0` confirmation (never dropping handles or slot charge on
+/// `WAIT_FAILED`).
+struct PreReservedTermReaper {
+    state: Arc<(Mutex<TermReaperCmd>, Condvar)>,
+}
+
+impl PreReservedTermReaper {
+    fn spawn(hooks: Option<&Arc<WindowsFaultHooks>>) -> io::Result<Self> {
+        if hooks.is_some_and(|h| h.should_fail_term_reaper_spawn()) {
+            return Err(io::Error::other(
+                "injected termination reaper spawn failure",
+            ));
+        }
+        let state =
+            Arc::new((Mutex::new(TermReaperCmd::Idle), Condvar::new()));
+        let state_t = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("intuitor-win-term-reap".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*state_t;
+                let cmd = {
+                    let Ok(mut guard) = lock.lock() else {
+                        return;
+                    };
+                    loop {
+                        match std::mem::replace(
+                            &mut *guard,
+                            TermReaperCmd::Idle,
+                        ) {
+                            TermReaperCmd::Idle => {
+                                let Ok(next) = cvar.wait(guard) else {
+                                    return;
+                                };
+                                guard = next;
+                            },
+                            other => break other,
+                        }
+                    }
+                };
+                if let TermReaperCmd::Confirm {
+                    h_process,
+                    job,
+                    work_guard,
+                    hooks,
+                } = cmd
+                {
+                    if let Some(h) = &hooks {
+                        h.signal_terminate_entered();
+                        h.wait_terminate_release();
+                    }
+                    loop {
+                        unsafe {
+                            let _ = TerminateProcess(h_process.raw(), 1);
+                            let _ = TerminateJobObject(job.raw(), 1);
+                        }
+                        let rc = unsafe {
+                            WaitForSingleObject(h_process.raw(), 100)
+                        };
+                        if rc == WAIT_OBJECT_0 {
+                            drop(h_process);
+                            drop(job);
+                            drop(work_guard);
+                            break;
+                        }
+                        if rc == WAIT_FAILED {
+                            // Cannot positively confirm kernel termination:
+                            // retain handles and work_guard rather than
+                            // falsely freeing slot capacity.
+                            std::mem::forget((h_process, job, work_guard));
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { state })
+    }
+
+    fn handoff(
+        self,
+        h_process: WinHandle,
+        job: WinHandle,
+        work_guard: LiveWorkGuard,
+        hooks: Option<Arc<WindowsFaultHooks>>,
+    ) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = TermReaperCmd::Confirm {
+                h_process,
+                job,
+                work_guard,
+                hooks,
+            };
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for PreReservedTermReaper {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock()
+            && matches!(*guard, TermReaperCmd::Idle)
+        {
+            *guard = TermReaperCmd::Disarm;
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Confirms termination of an unresumed child on pre-resume cancellation or
 /// `ResumeThread` failure. Never closes `h_process` or releases capacity while
-/// termination is unconfirmed; if delayed or termination API fails, transfers
-/// `(h_process, job)` to a detached cleanup thread and returns its completion
-/// signal alongside `HPCON` close waits.
+/// termination is unconfirmed; if delayed or termination API fails, hands off
+/// `(h_process, job, work_guard)` to the pre-reserved [`PreReservedTermReaper`]
+/// in O(1) without spawning threads or blocking past `deadline`.
 fn terminate_and_confirm_unresumed(
     h_process: WinHandle,
     h_thread: WinHandle,
     job: WinHandle,
+    term_reaper: PreReservedTermReaper,
     pty: &Arc<WindowsPtyShared>,
     deadline: Instant,
     hooks: Option<&Arc<WindowsFaultHooks>>,
-) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
-    // Close suspended thread handle immediately; process + job handles remain
-    // owned until kernel termination is confirmed.
+) {
+    // Acquire transitive live-work guard BEFORE releasing thread handle so
+    // tracker remains active through confirmed termination.
+    let work_guard = pty.work_tracker().track();
     drop(h_thread);
 
     let fail_term = hooks.is_some_and(|h| h.should_fail_or_delay_terminate());
@@ -243,7 +373,7 @@ fn terminate_and_confirm_unresumed(
         unsafe { TerminateJobObject(job.raw(), 1) != 0 }
     };
 
-    // Initiate guarded single independent ClosePseudoConsole asynchronously.
+    // Initiate pre-reserved single independent ClosePseudoConsole asynchronously.
     pty.begin_closing();
 
     let confirmed = if term_proc_ok || term_job_ok {
@@ -257,72 +387,14 @@ fn terminate_and_confirm_unresumed(
         false
     };
 
-    let mut waits = pty.pending_waits();
     if confirmed {
         drop(h_process);
         drop(job);
-        return waits;
+        drop(work_guard);
+        drop(term_reaper);
+    } else {
+        term_reaper.handoff(h_process, job, work_guard, hooks.cloned());
     }
-
-    // Termination failed or timed out: retain process + job handles in a
-    // detached cleanup owner until kernel termination is positively confirmed.
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    waits.push(Arc::clone(&done));
-    let payload = Arc::new(Mutex::new(Some((h_process, job))));
-    let payload_t = Arc::clone(&payload);
-    let done_t = Arc::clone(&done);
-    let hooks_t = hooks.cloned();
-    let spawned = std::thread::Builder::new()
-        .name("intuitor-win-term-reap".to_string())
-        .spawn(move || {
-            let Some((h_process, job)) =
-                payload_t.lock().ok().and_then(|mut g| g.take())
-            else {
-                return;
-            };
-            if let Some(h) = hooks_t {
-                h.wait_terminate_release();
-            }
-            loop {
-                unsafe {
-                    let _ = TerminateProcess(h_process.raw(), 1);
-                    let _ = TerminateJobObject(job.raw(), 1);
-                }
-                let rc = unsafe { WaitForSingleObject(h_process.raw(), 100) };
-                if rc == WAIT_OBJECT_0 {
-                    break;
-                }
-            }
-            drop(h_process);
-            drop(job);
-            let (lock, cvar) = &*done_t;
-            if let Ok(mut finished) = lock.lock() {
-                *finished = true;
-                cvar.notify_all();
-            }
-        });
-    if spawned.is_err() {
-        if let Some((h_process, job)) =
-            payload.lock().ok().and_then(|mut g| g.take())
-        {
-            if let Some(h) = hooks {
-                h.wait_terminate_release();
-            }
-            unsafe {
-                let _ = TerminateProcess(h_process.raw(), 1);
-                let _ = TerminateJobObject(job.raw(), 1);
-                let _ = WaitForSingleObject(h_process.raw(), INFINITE);
-            }
-            drop(h_process);
-            drop(job);
-        }
-        let (lock, cvar) = &*done;
-        if let Ok(mut finished) = lock.lock() {
-            *finished = true;
-            cvar.notify_all();
-        }
-    }
-    waits
 }
 
 /// Qualified direct Windows ConPTY + atomic Job Object launch path.
@@ -341,9 +413,22 @@ pub(super) fn spawn_direct_windows_with_hooks(
         return Ok(SpawnOutcome::ExecFailed {
             phase: "pe_validate",
             os_error: None,
-            pending_waits: pty_shared.pending_waits(),
         });
     }
+
+    // Reserve unresumed-termination cleanup worker BEFORE creating any Job
+    // Object or suspended child process so pre-resume failure/cancellation
+    // never faces a post-create thread-spawn failure.
+    let term_reaper = match PreReservedTermReaper::spawn(hooks) {
+        Ok(r) => r,
+        Err(err) => {
+            pty_shared.begin_closing();
+            return Ok(SpawnOutcome::ExecFailed {
+                phase: "reserve_cleanup",
+                os_error: err.raw_os_error(),
+            });
+        },
+    };
 
     let wide_exe = wide_null_path(spec.executable)?;
     let mut wide_cmdline =
@@ -356,9 +441,7 @@ pub(super) fn spawn_direct_windows_with_hooks(
     // Acquire HPCON value while open; reject if closing already began.
     let Some(hpc) = pty_shared.open_hpcon_handle() else {
         pty_shared.begin_closing();
-        return Ok(SpawnOutcome::Cancelled {
-            pending_waits: pty_shared.pending_waits(),
-        });
+        return Ok(SpawnOutcome::Cancelled);
     };
 
     if hooks.is_some_and(|h| h.should_reject_job_list_create()) {
@@ -366,7 +449,6 @@ pub(super) fn spawn_direct_windows_with_hooks(
         return Ok(SpawnOutcome::ExecFailed {
             phase: "create_process",
             os_error: Some(50),
-            pending_waits: pty_shared.pending_waits(),
         });
     }
 
@@ -392,7 +474,6 @@ pub(super) fn spawn_direct_windows_with_hooks(
         return Ok(SpawnOutcome::ExecFailed {
             phase: "create_process",
             os_error: Some(code),
-            pending_waits: pty_shared.pending_waits(),
         });
     }
 
@@ -413,7 +494,6 @@ pub(super) fn spawn_direct_windows_with_hooks(
         return Ok(SpawnOutcome::ExecFailed {
             phase: "create_process",
             os_error: Some(code),
-            pending_waits: pty_shared.pending_waits(),
         });
     }
 
@@ -455,7 +535,6 @@ pub(super) fn spawn_direct_windows_with_hooks(
         return Ok(SpawnOutcome::ExecFailed {
             phase: "create_process",
             os_error: Some(code),
-            pending_waits: pty_shared.pending_waits(),
         });
     }
 
@@ -496,6 +575,10 @@ pub(super) fn spawn_direct_windows_with_hooks(
     match resume_decision {
         Ok(()) => {
             drop(h_thread);
+            drop(term_reaper);
+            if let Some(h) = hooks {
+                h.on_post_resume_barrier(child_pid);
+            }
             let supervisor = Arc::new(WindowsProcessSupervisor::new(
                 Arc::new(h_process),
                 Arc::new(job),
@@ -509,21 +592,23 @@ pub(super) fn spawn_direct_windows_with_hooks(
             })
         },
         Err(None) => {
-            let pending_waits = terminate_and_confirm_unresumed(
+            terminate_and_confirm_unresumed(
                 h_process,
                 h_thread,
                 job,
+                term_reaper,
                 &pty_shared,
                 spec.cleanup_deadline,
                 hooks,
             );
-            Ok(SpawnOutcome::Cancelled { pending_waits })
+            Ok(SpawnOutcome::Cancelled)
         },
         Err(Some(os_err)) => {
-            let pending_waits = terminate_and_confirm_unresumed(
+            terminate_and_confirm_unresumed(
                 h_process,
                 h_thread,
                 job,
+                term_reaper,
                 &pty_shared,
                 spec.cleanup_deadline,
                 hooks,
@@ -531,7 +616,6 @@ pub(super) fn spawn_direct_windows_with_hooks(
             Ok(SpawnOutcome::ExecFailed {
                 phase: "resume",
                 os_error: Some(os_err),
-                pending_waits,
             })
         },
     }

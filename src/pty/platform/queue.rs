@@ -159,3 +159,95 @@ impl<T> CancellableQueue<T> {
         items
     }
 }
+
+/// Reference-counted live-work tracker with transitive lifetime ownership.
+///
+/// Every asynchronous platform helper (resize, independent
+/// `ClosePseudoConsole`, `Ctrl+C` write helper, detached `CancelIoEx`
+/// overlapped I/O reaper, detached `TerminateProcess` confirmation reaper)
+/// holds a [`LiveWorkGuard`]. Transferring a guard from a producer to a
+/// spawned child helper BEFORE releasing the parent's guard guarantees the
+/// active count never transiently drops to zero while any transitive
+/// descendant helper remains active, and dropping completed guards avoids
+/// unbounded memory growth over long-lived sessions.
+#[derive(Debug, Default)]
+pub struct LiveWorkTracker {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+/// RAII token decrementing [`LiveWorkTracker`] upon completion and waking
+/// teardown waiters once all transitive work reaches zero.
+#[derive(Debug)]
+pub struct LiveWorkGuard {
+    tracker: Arc<LiveWorkTracker>,
+}
+
+impl LiveWorkTracker {
+    /// Creates a new idle live-work tracker (`active == 0`).
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Registers one unit of live work and returns its RAII [`LiveWorkGuard`].
+    #[must_use]
+    pub fn track(self: &Arc<Self>) -> LiveWorkGuard {
+        if let Ok(mut n) = self.active.lock() {
+            *n += 1;
+        }
+        LiveWorkGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    /// Reports the current number of active live work units.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    /// Waits up to `deadline` for all tracked live work (including transitive
+    /// helpers registered while waiting) to finish. Returns `true` iff
+    /// `active == 0`.
+    pub fn wait_idle_until(&self, deadline: Instant) -> bool {
+        let Ok(mut n) = self.active.lock() else {
+            return false;
+        };
+        while *n > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let Ok((next, _)) = self.idle.wait_timeout(n, deadline - now)
+            else {
+                return false;
+            };
+            n = next;
+        }
+        true
+    }
+
+    /// Waits until all tracked live work completes (`active == 0`).
+    pub fn wait_idle(&self) {
+        if let Ok(mut n) = self.active.lock() {
+            while *n > 0 {
+                match self.idle.wait(n) {
+                    Ok(next) => n = next,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LiveWorkGuard {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.tracker.active.lock() {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.tracker.idle.notify_all();
+            }
+        }
+    }
+}

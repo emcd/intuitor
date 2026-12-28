@@ -1,13 +1,14 @@
 //! Win32 RAII handles, private current-user named-pipe DACLs, overlapped
 //! local named pipes (`PIPE_REJECT_REMOTE_CLIENTS`), manual-reset cancel
-//! events, and bounded `CancelIoEx` with detached kernel-completion ownership.
+//! events, continuous ConPTY close-drain reads, and exact-budget `CancelIoEx`
+//! handoff into the pre-reserved [`DetachedIoReaper`].
 
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -44,11 +45,13 @@ use windows_sys::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject,
 };
 
-use super::super::PollRead;
-use super::{DoneSignal, WindowsFaultHooks};
+use super::super::super::worker::WorkerMailbox;
+use super::super::{LiveWorkGuard, LiveWorkTracker, PollRead};
+use super::WindowsFaultHooks;
+use super::reaper::{DetachedIoReaper, OverlappedOp, is_overlapped_terminal};
 
-/// Bounded wait for kernel `CancelIoEx` completion before transferring
-/// `OVERLAPPED`/buffer/handle/slot ownership to a detached completion owner.
+/// Bounded wait for kernel `CancelIoEx` completion before handing off
+/// `OVERLAPPED`/buffer/handle/guard ownership to [`DetachedIoReaper`].
 const CANCEL_IO_GRACE: Duration = Duration::from_millis(50);
 
 /// Default pipe buffer size (64 KiB) for ConPTY named pipes.
@@ -372,160 +375,80 @@ pub(super) fn create_overlapped_pipe_pair(
     Ok((server, client))
 }
 
-/// Heap-owned overlapped I/O state whose addresses remain pinned even when
-/// transferred to a detached completion thread upon delayed `CancelIoEx`.
-struct OverlappedOp {
-    overlapped: Box<OVERLAPPED>,
-    io_event: WinHandle,
-    buf: Vec<u8>,
-}
-
-unsafe impl Send for OverlappedOp {}
-
-impl OverlappedOp {
-    fn new(buf: Vec<u8>) -> io::Result<Self> {
-        let io_event = WinHandle::from_raw(unsafe {
-            CreateEventW(ptr::null(), 1, 0, ptr::null())
-        })?;
-        let mut overlapped =
-            Box::new(unsafe { std::mem::zeroed::<OVERLAPPED>() });
-        overlapped.hEvent = io_event.raw();
-        Ok(Self {
-            overlapped,
-            io_event,
-            buf,
-        })
-    }
-}
-
-fn spawn_detached_io_reaper(
-    pipe: Arc<WinHandle>,
-    op: OverlappedOp,
-    hooks: Option<Arc<WindowsFaultHooks>>,
-    detached_waits: &Mutex<Vec<DoneSignal>>,
-) {
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    if let Ok(mut list) = detached_waits.lock() {
-        list.push(Arc::clone(&done));
-    }
-    let payload = Arc::new(Mutex::new(Some((pipe, op))));
-    let payload_t = Arc::clone(&payload);
-    let hooks_t = hooks.clone();
-    let done_t = Arc::clone(&done);
-    let spawned = std::thread::Builder::new()
-        .name("intuitor-win-io-reap".to_string())
-        .spawn(move || {
-            if let Some((pipe, mut op)) =
-                payload_t.lock().ok().and_then(|mut g| g.take())
-            {
-                let mut transferred: u32 = 0;
-                let _ = unsafe {
-                    GetOverlappedResult(
-                        pipe.raw(),
-                        &raw mut *op.overlapped,
-                        &raw mut transferred,
-                        1,
-                    )
-                };
-                if let Some(h) = hooks_t {
-                    h.wait_cancel_io_release();
-                }
-                drop(op);
-                drop(pipe);
-            }
-            let (lock, cvar) = &*done_t;
-            if let Ok(mut finished) = lock.lock() {
-                *finished = true;
-                cvar.notify_all();
-            }
-        });
-    if spawned.is_err() {
-        // Fallback: finish waiting inline so kernel pointers are never freed
-        // while an IRP is still active.
-        if let Some((pipe, mut op)) =
-            payload.lock().ok().and_then(|mut g| g.take())
-        {
-            let mut transferred: u32 = 0;
-            let _ = unsafe {
-                GetOverlappedResult(
-                    pipe.raw(),
-                    &raw mut *op.overlapped,
-                    &raw mut transferred,
-                    1,
-                )
-            };
-            if let Some(h) = hooks {
-                h.wait_cancel_io_release();
-            }
-            drop(op);
-            drop(pipe);
-        }
-        let (lock, cvar) = &*done;
-        if let Ok(mut finished) = lock.lock() {
-            *finished = true;
-            cvar.notify_all();
-        }
-    }
-}
-
-/// Cancels an in-flight overlapped operation via `CancelIoEx`, waiting up to
-/// `grace` for kernel completion; if kernel completion is delayed (or
-/// `WAIT_FAILED` occurs, or fault injection simulates delay), transfers
-/// `pipe` + `op` (`OVERLAPPED`, event, heap buffer) to a detached completion
-/// owner registered in `detached_waits`.
+/// Cancels an in-flight overlapped operation via `CancelIoEx`, waiting at most
+/// `grace` (0 ms when a caller's deadline has already expired) for positive
+/// terminal kernel completion; otherwise transfers `pipe`, `op`, and the
+/// caller's transitive [`LiveWorkGuard`] into the pre-reserved
+/// [`DetachedIoReaper`] in O(1) without spawning threads or blocking inline.
 fn cancel_or_detach_overlapped(
     pipe: &Arc<WinHandle>,
     mut op: OverlappedOp,
     grace: Duration,
     hooks: Option<&Arc<WindowsFaultHooks>>,
-    detached_waits: &Mutex<Vec<DoneSignal>>,
+    io_reaper: &DetachedIoReaper,
+    work_guard: LiveWorkGuard,
 ) {
     unsafe {
         let _ = CancelIoEx(pipe.raw(), &raw mut *op.overlapped);
     }
     if hooks.is_some_and(|h| h.should_delay_cancel_io()) {
-        spawn_detached_io_reaper(
-            Arc::clone(pipe),
-            op,
-            hooks.cloned(),
-            detached_waits,
-        );
+        io_reaper.enqueue(Arc::clone(pipe), op, work_guard, true);
         return;
     }
     let wait_ms = grace.as_millis().min(u128::from(u32::MAX - 1)) as u32;
     let rc = unsafe { WaitForSingleObject(op.io_event.raw(), wait_ms) };
-    if rc == WAIT_OBJECT_0 {
-        let mut transferred: u32 = 0;
-        let _ = unsafe {
-            GetOverlappedResult(
-                pipe.raw(),
-                &raw mut *op.overlapped,
-                &raw mut transferred,
-                0,
-            )
-        };
+    if rc == WAIT_OBJECT_0 && is_overlapped_terminal(pipe, &mut op) {
         drop(op);
+        drop(work_guard);
     } else {
-        spawn_detached_io_reaper(
-            Arc::clone(pipe),
-            op,
-            hooks.cloned(),
-            detached_waits,
-        );
+        io_reaper.enqueue(Arc::clone(pipe), op, work_guard, false);
+    }
+}
+
+/// Parameters coordinating cancellable overlapped reads with pending
+/// `ClosePseudoConsole` drain ownership.
+pub(super) struct ReadDrainContext<'a> {
+    pub(super) closing: &'a AtomicBool,
+    pub(super) close_finished: &'a CancelEvent,
+    pub(super) drained_during_close: &'a AtomicUsize,
+    pub(super) mailbox: &'a Mutex<Option<Arc<WorkerMailbox>>>,
+    pub(super) hooks: Option<&'a Arc<WindowsFaultHooks>>,
+    pub(super) io_reaper: &'a DetachedIoReaper,
+    pub(super) work_tracker: &'a Arc<LiveWorkTracker>,
+}
+
+impl ReadDrainContext<'_> {
+    fn cancel_mailbox_pty_input(&self) {
+        if let Ok(slot) = self.mailbox.lock()
+            && let Some(mb) = slot.as_ref()
+        {
+            mb.cancel_pty_input();
+        }
     }
 }
 
 /// Performs a cancellable overlapped `ReadFile` on `pipe` into `out_buf`.
+///
+/// On Windows ConPTY, the reader NEVER returns `PollRead::Cancelled` before
+/// `ClosePseudoConsole` has finished (`close_finished.is_triggered()`): even
+/// if early launch cancellation (`SpawnDropGuard` / `shutdown_all`) triggers
+/// `cancel` before `begin_closing()`, the reader switches the mailbox into
+/// discard-drain mode and keeps draining ConPTY output continuously through
+/// pending `ClosePseudoConsole` until EOF or `close_finished` signals.
 pub(super) fn read_overlapped_cancellable(
     pipe: &Arc<WinHandle>,
     cancel: &CancelEvent,
     out_buf: &mut [u8],
-    hooks: Option<&Arc<WindowsFaultHooks>>,
-    detached_waits: &Mutex<Vec<DoneSignal>>,
+    ctx: &ReadDrainContext<'_>,
 ) -> PollRead {
     if cancel.is_triggered() {
-        return PollRead::Cancelled;
+        if ctx.close_finished.is_triggered() {
+            return PollRead::Cancelled;
+        }
+        ctx.cancel_mailbox_pty_input();
     }
+
+    let work_guard = ctx.work_tracker.track();
     let mut op = match OverlappedOp::new(vec![0u8; out_buf.len()]) {
         Ok(op) => op,
         Err(err) => return PollRead::Error(err),
@@ -558,6 +481,10 @@ pub(super) fn read_overlapped_cancellable(
             return PollRead::Eof;
         }
         out_buf[..n].copy_from_slice(&op.buf[..n]);
+        if cancel.is_triggered() {
+            ctx.cancel_mailbox_pty_input();
+        }
+        record_close_drain(n, ctx);
         return PollRead::Data(n);
     }
 
@@ -566,47 +493,80 @@ pub(super) fn read_overlapped_cancellable(
         return classify_read_error(err);
     }
 
-    let handles = [op.io_event.raw(), cancel.raw_handle()];
-    let wait_rc =
-        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-    if wait_rc == WAIT_OBJECT_0 {
-        let mut transferred: u32 = 0;
-        let res = unsafe {
-            GetOverlappedResult(
-                pipe.raw(),
-                &raw mut *op.overlapped,
-                &raw mut transferred,
-                0,
-            )
+    loop {
+        if cancel.is_triggered() && !ctx.close_finished.is_triggered() {
+            ctx.cancel_mailbox_pty_input();
+        }
+        let abort_handle = if ctx.close_finished.is_triggered() {
+            cancel.raw_handle()
+        } else {
+            ctx.close_finished.raw_handle()
         };
-        if res == 0 {
-            return classify_read_error(unsafe { GetLastError() });
+        let handles = [op.io_event.raw(), abort_handle];
+        let wait_rc = unsafe {
+            WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
+        };
+        if wait_rc == WAIT_OBJECT_0 {
+            let mut transferred: u32 = 0;
+            let res = unsafe {
+                GetOverlappedResult(
+                    pipe.raw(),
+                    &raw mut *op.overlapped,
+                    &raw mut transferred,
+                    0,
+                )
+            };
+            if res == 0 {
+                return classify_read_error(unsafe { GetLastError() });
+            }
+            let n = transferred as usize;
+            if n == 0 {
+                return PollRead::Eof;
+            }
+            out_buf[..n].copy_from_slice(&op.buf[..n]);
+            if cancel.is_triggered() {
+                ctx.cancel_mailbox_pty_input();
+            }
+            record_close_drain(n, ctx);
+            return PollRead::Data(n);
+        } else if wait_rc == WAIT_OBJECT_0 + 1 {
+            if !ctx.close_finished.is_triggered() {
+                continue;
+            }
+            if !cancel.is_triggered() {
+                continue;
+            }
+            cancel_or_detach_overlapped(
+                pipe,
+                op,
+                CANCEL_IO_GRACE,
+                ctx.hooks,
+                ctx.io_reaper,
+                work_guard,
+            );
+            return PollRead::Cancelled;
+        } else {
+            let wait_err = io::Error::last_os_error();
+            cancel_or_detach_overlapped(
+                pipe,
+                op,
+                CANCEL_IO_GRACE,
+                ctx.hooks,
+                ctx.io_reaper,
+                work_guard,
+            );
+            return PollRead::Error(wait_err);
         }
-        let n = transferred as usize;
-        if n == 0 {
-            return PollRead::Eof;
+    }
+}
+
+fn record_close_drain(bytes: usize, ctx: &ReadDrainContext<'_>) {
+    if ctx.closing.load(Ordering::Acquire) {
+        ctx.drained_during_close.fetch_add(bytes, Ordering::AcqRel);
+        if let Some(h) = ctx.hooks {
+            h.drained_bytes_during_close
+                .fetch_add(bytes, Ordering::AcqRel);
         }
-        out_buf[..n].copy_from_slice(&op.buf[..n]);
-        PollRead::Data(n)
-    } else if wait_rc == WAIT_OBJECT_0 + 1 {
-        cancel_or_detach_overlapped(
-            pipe,
-            op,
-            CANCEL_IO_GRACE,
-            hooks,
-            detached_waits,
-        );
-        PollRead::Cancelled
-    } else {
-        let wait_err = io::Error::last_os_error();
-        cancel_or_detach_overlapped(
-            pipe,
-            op,
-            CANCEL_IO_GRACE,
-            hooks,
-            detached_waits,
-        );
-        PollRead::Error(wait_err)
     }
 }
 
@@ -618,14 +578,18 @@ fn classify_read_error(err: u32) -> PollRead {
     }
 }
 
-/// Performs a bounded cancellable overlapped `WriteFile` on `pipe`.
+/// Performs a strictly bounded cancellable overlapped `WriteFile` on `pipe`.
+/// Never adds fixed grace past `timeout`; on cancellation, timeout, or wait
+/// error hands off any non-terminal IRP and its transitive [`LiveWorkGuard`]
+/// to [`DetachedIoReaper`].
 pub(super) fn write_overlapped_cancellable(
     pipe: &Arc<WinHandle>,
     cancel: &CancelEvent,
     data: &[u8],
     timeout: Duration,
     hooks: Option<&Arc<WindowsFaultHooks>>,
-    detached_waits: &Mutex<Vec<DoneSignal>>,
+    io_reaper: &DetachedIoReaper,
+    work_tracker: &Arc<LiveWorkTracker>,
 ) -> io::Result<usize> {
     let deadline = Instant::now() + timeout;
     let mut written = 0usize;
@@ -643,6 +607,7 @@ pub(super) fn write_overlapped_cancellable(
                 "pty write timed out",
             ));
         }
+        let work_guard = work_tracker.track();
         let mut op = OverlappedOp::new(data[written..].to_vec())?;
         let len = op.buf.len().min(u32::MAX as usize) as u32;
         let ok = unsafe {
@@ -708,23 +673,22 @@ pub(super) fn write_overlapped_cancellable(
                 .saturating_duration_since(Instant::now())
                 .min(CANCEL_IO_GRACE);
             cancel_or_detach_overlapped(
-                pipe,
-                op,
-                grace,
-                hooks,
-                detached_waits,
+                pipe, op, grace, hooks, io_reaper, work_guard,
             );
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "pty write cancelled",
             ));
         } else if wait_rc == WAIT_TIMEOUT {
+            // Budget already reached: 0ms non-blocking cancel check, immediate
+            // handoff to pre-reserved reaper if kernel hasn't completed yet.
             cancel_or_detach_overlapped(
                 pipe,
                 op,
-                Duration::from_millis(20),
+                Duration::ZERO,
                 hooks,
-                detached_waits,
+                io_reaper,
+                work_guard,
             );
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -733,12 +697,11 @@ pub(super) fn write_overlapped_cancellable(
         } else {
             debug_assert_eq!(wait_rc, WAIT_FAILED);
             let wait_err = io::Error::last_os_error();
+            let grace = deadline
+                .saturating_duration_since(Instant::now())
+                .min(CANCEL_IO_GRACE);
             cancel_or_detach_overlapped(
-                pipe,
-                op,
-                Duration::from_millis(20),
-                hooks,
-                detached_waits,
+                pipe, op, grace, hooks, io_reaper, work_guard,
             );
             return Err(wait_err);
         }

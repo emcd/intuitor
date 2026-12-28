@@ -12,12 +12,15 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use queue::{CancellableQueue, QueueRecvError, QueueSendError};
+pub use queue::{
+    CancellableQueue, LiveWorkGuard, LiveWorkTracker, QueueRecvError,
+    QueueSendError,
+};
 
 /// Terminal grid and pixel dimensions applied to a PTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,18 +294,20 @@ impl PlatformPtyControl {
         }
     }
 
-    /// Returns completion signals for any asynchronously running platform PTY
-    /// helpers (`ResizePseudoConsole` / `ClosePseudoConsole` on Windows) that
-    /// must finish before releasing the session slot permit.
+    /// Returns the shared transitive live-work tracker covering all
+    /// asynchronous platform helpers (`ResizePseudoConsole`,
+    /// `ClosePseudoConsole`, `Ctrl+C` write helpers, detached `CancelIoEx`
+    /// overlapped I/O reapers, and detached `TerminateProcess` reapers on
+    /// Windows; `None` on Unix where no detached platform helpers exist).
     #[must_use]
-    pub fn pending_waits(&self) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
+    pub fn work_tracker(&self) -> Option<Arc<LiveWorkTracker>> {
         #[cfg(unix)]
         {
-            Vec::new()
+            None
         }
         #[cfg(windows)]
         {
-            self.inner.pending_waits()
+            Some(self.inner.work_tracker())
         }
     }
 }
@@ -346,21 +351,6 @@ impl PlatformPtyReader {
         #[cfg(windows)]
         {
             true
-        }
-    }
-
-    /// Returns any detached I/O completion signals created by delayed
-    /// `CancelIoEx` completion so the session slot remains charged through
-    /// terminal kernel completion.
-    #[must_use]
-    pub fn pending_waits(&self) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
-        #[cfg(unix)]
-        {
-            Vec::new()
-        }
-        #[cfg(windows)]
-        {
-            self.inner.pending_waits()
         }
     }
 
@@ -415,20 +405,6 @@ impl PlatformPtyWriter {
         {
             self.inner
                 .write_cancellable(cancel.as_windows(), data, timeout)
-        }
-    }
-
-    /// Returns any detached I/O completion signals created by delayed
-    /// `CancelIoEx` completion on timed-out or cancelled writes.
-    #[must_use]
-    pub fn pending_waits(&self) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
-        #[cfg(unix)]
-        {
-            Vec::new()
-        }
-        #[cfg(windows)]
-        {
-            self.inner.pending_waits()
         }
     }
 }
@@ -552,16 +528,9 @@ pub enum SpawnOutcome {
         phase: &'static str,
         /// OS error code, if known.
         os_error: Option<i32>,
-        /// Detached cleanup completion signals that must retain the session
-        /// slot in `unresolved_teardown_count` until confirmed completion.
-        pending_waits: Vec<Arc<(Mutex<bool>, Condvar)>>,
     },
     /// Launch was cancelled cleanly before publication or child resume.
-    Cancelled {
-        /// Detached cleanup completion signals, if termination/close outlasted
-        /// the bounded cleanup deadline.
-        pending_waits: Vec<Arc<(Mutex<bool>, Condvar)>>,
-    },
+    Cancelled,
     /// Direct-child ownership was lost (`ECHILD`) at handoff; numeric PID/PGID
     /// authority is permanently invalidated.
     OwnershipLostAtHandoff {
@@ -620,13 +589,6 @@ pub trait ProcessSupervisor: Send + Sync {
         leader_pid: u32,
         leader_exited: bool,
     ) -> GroupState;
-
-    /// Returns any completion signals for asynchronous platform teardown
-    /// helpers owned by this supervisor (e.g., Windows `ClosePseudoConsole` or
-    /// `Ctrl+C` write helpers) so a single slot permit covers all helpers.
-    fn pending_waits(&self) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
-        Vec::new()
-    }
 }
 
 /// Platform runtime seam coordinating PTY allocation, process supervision,

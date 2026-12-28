@@ -22,8 +22,7 @@ use super::PtyError;
 use super::lifecycle::{ChildLifecycleState, LifecycleHandle};
 use super::platform::{
     ChildExitStatus, DefaultPtyRuntime, LaunchDelivery, PlatformCancel,
-    PlatformPtyControl, PlatformPtyWriter, ProcessSupervisor, PtyRuntime,
-    PtySize,
+    PlatformPtyControl, ProcessSupervisor, PtyRuntime, PtySize,
 };
 use super::slots::{SessionSlotAccounting, SessionSlotPermit, SlotCounts};
 use super::types::{SessionSummary, validate_dimensions};
@@ -98,8 +97,6 @@ pub(super) struct SessionEntry {
     pub(super) pid: u32,
     pub(super) created_at: String,
     pub(super) pty: PlatformPtyControl,
-    pub(super) writer: Arc<PlatformPtyWriter>,
-    pub(super) supervisor: Arc<dyn ProcessSupervisor>,
     pub(super) cancel: Arc<PlatformCancel>,
     pub(super) mailbox: Arc<WorkerMailbox>,
     pub(super) activity_rx: watch::Receiver<VtActivityState>,

@@ -15,8 +15,8 @@ use super::lifecycle::{
 };
 use super::manager::{SessionEntry, SessionRegistry};
 use super::platform::{
-    ChildExitStatus, GroupClearance, PlatformCancel, PlatformPtyControl,
-    PlatformPtyWriter, ProcessSupervisor, PtyRuntime, SignalKind,
+    ChildExitStatus, GroupClearance, LiveWorkTracker, PlatformCancel,
+    PlatformPtyControl, ProcessSupervisor, PtyRuntime, SignalKind,
 };
 use super::slots::{SessionSlotPermit, SlotBucket};
 use super::types::CloseOutcome;
@@ -106,73 +106,48 @@ struct UnreapedChild {
 }
 
 /// Post-cutoff cleanup ownership carried on an already-running blocking worker
-/// so one owner retains the [`SessionSlotPermit`] through both eventual child
-/// reap/`ECHILD` and every unfinished helper completion without needing another
-/// OS thread spawn.
+/// so one owner retains the [`SessionSlotPermit`] through eventual child
+/// reap/`ECHILD`, every unfinished producer thread, and every transitive
+/// platform helper tracked in [`LiveWorkTracker`] without needing another OS
+/// thread spawn.
 pub(super) struct DeferredCleanup {
     permit: SessionSlotPermit,
     unreaped_child: Option<UnreapedChild>,
     helper_waits: Vec<Arc<(Mutex<bool>, Condvar)>>,
+    work_tracker: Option<Arc<LiveWorkTracker>>,
 }
 
 impl DeferredCleanup {
-    /// Finishes all remaining child reaping and helper waits, then drops the
-    /// held [`SessionSlotPermit`] only once every outstanding resource exits.
+    /// Finishes all remaining child reaping, producer thread exits, and
+    /// transitive platform helper completions, then drops the held
+    /// [`SessionSlotPermit`] only once every outstanding resource exits.
     pub(super) fn finish(self) {
         let Self {
             permit,
             unreaped_child,
             helper_waits,
+            work_tracker,
         } = self;
         let _held_permit = permit;
         if let Some(child) = unreaped_child {
             finish_reap_loop_inline(child.pid, child.pgid, &*child.supervisor);
         }
         wait_all_done_signals(helper_waits);
-    }
-}
-
-fn wait_signal_until(
-    sig: &Arc<(Mutex<bool>, Condvar)>,
-    deadline: Instant,
-) -> bool {
-    let (lock, cvar) = &**sig;
-    let Ok(mut done) = lock.lock() else {
-        return false;
-    };
-    while !*done {
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        let Ok((next, _)) = cvar.wait_timeout(done, deadline - now) else {
-            return false;
-        };
-        done = next;
-    }
-    true
-}
-
-fn collect_unfinished_waits(
-    candidates: Vec<Arc<(Mutex<bool>, Condvar)>>,
-    deadline: Instant,
-) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
-    let mut unfinished = Vec::new();
-    for sig in candidates {
-        if !wait_signal_until(&sig, deadline) {
-            unfinished.push(sig);
+        if let Some(tracker) = work_tracker {
+            tracker.wait_idle();
         }
     }
-    unfinished
 }
 
-pub(super) fn reclaim_extra_waits(
+pub(super) fn reclaim_work_tracker(
     mut permit: SessionSlotPermit,
-    extra_waits: Vec<Arc<(Mutex<bool>, Condvar)>>,
+    work_tracker: Option<Arc<LiveWorkTracker>>,
     deadline: Instant,
 ) -> Option<DeferredCleanup> {
-    let unfinished = collect_unfinished_waits(extra_waits, deadline);
-    if unfinished.is_empty() {
+    let idle = work_tracker
+        .as_ref()
+        .is_none_or(|t| t.wait_idle_until(deadline));
+    if idle {
         drop(permit);
         None
     } else {
@@ -180,7 +155,8 @@ pub(super) fn reclaim_extra_waits(
         Some(DeferredCleanup {
             permit,
             unreaped_child: None,
-            helper_waits: unfinished,
+            helper_waits: Vec::new(),
+            work_tracker,
         })
     }
 }
@@ -213,11 +189,10 @@ pub(super) fn close_session_blocking(
     let reader_joined = entry.reader_thread.join_until(deadline);
     let vt_joined = entry.vt_thread.join_until(deadline);
 
-    let mut platform_candidates = entry.pty.pending_waits();
-    platform_candidates.extend(entry.writer.pending_waits());
-    platform_candidates.extend(entry.supervisor.pending_waits());
-    let platform_unfinished =
-        collect_unfinished_waits(platform_candidates, deadline);
+    let work_tracker = entry.pty.work_tracker();
+    let helpers_idle = work_tracker
+        .as_ref()
+        .is_none_or(|t| t.wait_idle_until(deadline));
 
     let life_outcome = life_outcome_opt.unwrap_or(LifecycleTeardownOutcome {
         exit_status: entry.lifecycle_rx.borrow().exit_status,
@@ -244,7 +219,7 @@ pub(super) fn close_session_blocking(
     if !vt_joined {
         timed_out_components.push("vt_worker".to_string());
     }
-    if !platform_unfinished.is_empty() {
+    if !helpers_idle {
         timed_out_components.push("platform_helper".to_string());
     }
 
@@ -260,12 +235,11 @@ pub(super) fn close_session_blocking(
     if !vt_joined {
         waits.push(entry.vt_thread.done_signal());
     }
-    waits.extend(platform_unfinished);
 
     let deferred = if let Ok(mut guard) = entry.permit.lock()
         && let Some(mut permit) = guard.take()
     {
-        if waits.is_empty() {
+        if waits.is_empty() && helpers_idle {
             drop(permit);
             None
         } else {
@@ -274,6 +248,7 @@ pub(super) fn close_session_blocking(
                 permit,
                 unreaped_child: None,
                 helper_waits: waits,
+                work_tracker,
             })
         }
     } else {
@@ -312,12 +287,10 @@ pub(super) fn teardown_unpublished_entry(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn abort_vt_and_reclaim(
     pty: &PlatformPtyControl,
-    writer: &PlatformPtyWriter,
     cancel: &PlatformCancel,
     mailbox: &WorkerMailbox,
     reader_thread: Option<&TimedThread>,
     vt_thread: &TimedThread,
-    mut extra_waits: Vec<Arc<(Mutex<bool>, Condvar)>>,
     mut permit: SessionSlotPermit,
     deadline: Instant,
 ) -> Option<DeferredCleanup> {
@@ -327,8 +300,10 @@ pub(super) fn abort_vt_and_reclaim(
     mailbox.request_shutdown();
     let reader_joined = reader_thread.is_none_or(|rt| rt.join_until(deadline));
     let vt_joined = vt_thread.join_until(deadline);
-    extra_waits.extend(pty.pending_waits());
-    extra_waits.extend(writer.pending_waits());
+    let work_tracker = pty.work_tracker();
+    let helpers_idle = work_tracker
+        .as_ref()
+        .is_none_or(|t| t.wait_idle_until(deadline));
     let mut waits = Vec::new();
     if !reader_joined && let Some(rt) = reader_thread {
         waits.push(rt.done_signal());
@@ -336,8 +311,7 @@ pub(super) fn abort_vt_and_reclaim(
     if !vt_joined {
         waits.push(vt_thread.done_signal());
     }
-    waits.extend(collect_unfinished_waits(extra_waits, deadline));
-    if waits.is_empty() {
+    if waits.is_empty() && helpers_idle {
         drop(permit);
         None
     } else {
@@ -346,6 +320,7 @@ pub(super) fn abort_vt_and_reclaim(
             permit,
             unreaped_child: None,
             helper_waits: waits,
+            work_tracker,
         })
     }
 }
@@ -356,7 +331,6 @@ pub(super) fn cleanup_child_and_helpers(
     verified_pgid: Option<u32>,
     initial_exit: Option<ChildExitStatus>,
     pty: PlatformPtyControl,
-    writer: &PlatformPtyWriter,
     cancel: &PlatformCancel,
     mailbox: &WorkerMailbox,
     reader_thread: Option<&TimedThread>,
@@ -401,9 +375,10 @@ pub(super) fn cleanup_child_and_helpers(
             let reader_joined =
                 reader_thread.is_none_or(|rt| rt.join_until(deadline));
             let vt_joined = vt_thread.join_until(deadline);
-            let mut extra = pty.pending_waits();
-            extra.extend(writer.pending_waits());
-            extra.extend(supervisor.pending_waits());
+            let work_tracker = pty.work_tracker();
+            let helpers_idle = work_tracker
+                .as_ref()
+                .is_none_or(|t| t.wait_idle_until(deadline));
             let mut waits = Vec::new();
             if !life_joined {
                 waits.push(handle.done_signal());
@@ -414,9 +389,8 @@ pub(super) fn cleanup_child_and_helpers(
             if !vt_joined {
                 waits.push(vt_thread.done_signal());
             }
-            waits.extend(collect_unfinished_waits(extra, deadline));
             drop(pty);
-            if waits.is_empty() {
+            if waits.is_empty() && helpers_idle {
                 drop(permit);
                 None
             } else {
@@ -425,6 +399,7 @@ pub(super) fn cleanup_child_and_helpers(
                     permit,
                     unreaped_child: None,
                     helper_waits: waits,
+                    work_tracker,
                 })
             }
         },
@@ -433,7 +408,6 @@ pub(super) fn cleanup_child_and_helpers(
             verified_pgid,
             initial_exit,
             pty,
-            writer,
             reader_thread,
             vt_thread,
             supervisor,
@@ -450,7 +424,6 @@ pub(super) fn cleanup_child_and_helpers_inline(
     verified_pgid: Option<u32>,
     initial_exit: Option<ChildExitStatus>,
     pty: PlatformPtyControl,
-    writer: &PlatformPtyWriter,
     cancel: &PlatformCancel,
     mailbox: &WorkerMailbox,
     reader_thread: &TimedThread,
@@ -473,7 +446,6 @@ pub(super) fn cleanup_child_and_helpers_inline(
         verified_pgid,
         initial_exit,
         pty,
-        writer,
         Some(reader_thread),
         vt_thread,
         supervisor,
@@ -489,7 +461,6 @@ fn finalize_inline_child_and_helpers(
     verified_pgid: Option<u32>,
     initial_exit: Option<ChildExitStatus>,
     pty: PlatformPtyControl,
-    writer: &PlatformPtyWriter,
     reader_thread: Option<&TimedThread>,
     vt_thread: &TimedThread,
     supervisor: Arc<dyn ProcessSupervisor>,
@@ -514,9 +485,10 @@ fn finalize_inline_child_and_helpers(
     let reader_joined =
         reader_thread.is_none_or(|rt| rt.join_until(join_deadline));
     let vt_joined = vt_thread.join_until(join_deadline);
-    let mut extra = pty.pending_waits();
-    extra.extend(writer.pending_waits());
-    extra.extend(supervisor.pending_waits());
+    let work_tracker = pty.work_tracker();
+    let helpers_idle = work_tracker
+        .as_ref()
+        .is_none_or(|t| t.wait_idle_until(join_deadline));
     let mut waits = Vec::new();
     if !reader_joined && let Some(rt) = reader_thread {
         waits.push(rt.done_signal());
@@ -524,7 +496,6 @@ fn finalize_inline_child_and_helpers(
     if !vt_joined {
         waits.push(vt_thread.done_signal());
     }
-    waits.extend(collect_unfinished_waits(extra, join_deadline));
     drop(pty);
     let unreaped_child = if !out.reaped && !out.ownership_lost {
         Some(UnreapedChild {
@@ -535,7 +506,7 @@ fn finalize_inline_child_and_helpers(
     } else {
         None
     };
-    if unreaped_child.is_none() && waits.is_empty() {
+    if unreaped_child.is_none() && waits.is_empty() && helpers_idle {
         drop(permit);
         None
     } else {
@@ -544,6 +515,7 @@ fn finalize_inline_child_and_helpers(
             permit,
             unreaped_child,
             helper_waits: waits,
+            work_tracker,
         })
     }
 }

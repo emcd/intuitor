@@ -1,10 +1,12 @@
 //! Handle-backed Win32 Job Object [`ProcessSupervisor`] with non-blocking
 //! exit observation, tri-state `JobObjectBasicProcessIdList` clearance,
-//! non-blocking `SIGINT` (`0x03`) and `SIGTERM`/`SIGHUP` (`ClosePseudoConsole`)
-//! helpers, and guaranteed single `HPCON` close across all terminal paths.
+//! non-blocking `SIGINT` (`0x03`) and pre-reserved `SIGTERM`/`SIGHUP`
+//! (`ClosePseudoConsole`) helpers tracked transitively via
+//! [`LiveWorkTracker`], and guaranteed single `HPCON` close across all
+//! terminal paths.
 
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -23,9 +25,7 @@ use super::super::{
     WaitProbe,
 };
 use super::io_ops::{CancelEvent, WinHandle};
-use super::{
-    DoneSignal, WindowsFaultHooks, WindowsPtyShared, WindowsPtyWriter,
-};
+use super::{WindowsFaultHooks, WindowsPtyShared, WindowsPtyWriter};
 
 const CTRLC_WRITE_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -36,7 +36,6 @@ pub struct WindowsProcessSupervisor {
     job: Arc<WinHandle>,
     pty: Arc<WindowsPtyShared>,
     writer: Arc<WindowsPtyWriter>,
-    helper_waits: Mutex<Vec<DoneSignal>>,
     _hooks: Option<Arc<WindowsFaultHooks>>,
 }
 
@@ -54,7 +53,6 @@ impl WindowsProcessSupervisor {
             job,
             pty,
             writer,
-            helper_waits: Mutex::new(Vec::new()),
             _hooks: hooks,
         }
     }
@@ -76,16 +74,15 @@ impl WindowsProcessSupervisor {
         }
     }
 
-    fn spawn_ctrl_c_helper(&self) {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        if let Ok(mut list) = self.helper_waits.lock() {
-            list.push(Arc::clone(&done));
-        }
+    fn spawn_ctrl_c_helper(&self) -> Result<(), i32> {
+        // Acquire transitive live-work guard BEFORE returning so teardown
+        // waits for both this helper AND any overlapped write IRP it detaches.
+        let work_guard = self.pty.work_tracker().track();
         let writer = Arc::clone(&self.writer);
-        let done_t = Arc::clone(&done);
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("intuitor-win-ctrlc".to_string())
             .spawn(move || {
+                let _held_guard = work_guard;
                 if let Ok(cancel) = CancelEvent::new() {
                     let _ = writer.write_cancellable(
                         &cancel,
@@ -93,19 +90,9 @@ impl WindowsProcessSupervisor {
                         CTRLC_WRITE_TIMEOUT,
                     );
                 }
-                let (lock, cvar) = &*done_t;
-                if let Ok(mut finished) = lock.lock() {
-                    *finished = true;
-                    cvar.notify_all();
-                }
-            });
-        if spawned.is_err() {
-            let (lock, cvar) = &*done;
-            if let Ok(mut finished) = lock.lock() {
-                *finished = true;
-                cvar.notify_all();
-            }
-        }
+            })
+            .map(|_| ())
+            .map_err(|err| err.raw_os_error().unwrap_or(8))
     }
 }
 
@@ -142,13 +129,13 @@ impl ProcessSupervisor for WindowsProcessSupervisor {
             SignalKind::SigInt => {
                 // Non-blocking overlapped Ctrl+C (0x03) helper: NEVER stalls
                 // the escalation owner past the grace deadline.
-                self.spawn_ctrl_c_helper();
-                Ok(())
+                self.spawn_ctrl_c_helper()
             },
             SignalKind::SigTerm | SignalKind::SigHup => {
                 // Sets atomic `closing`, switches reader to saturation-immune
-                // drain, and starts independent ClosePseudoConsole helper
-                // without ever blocking the lifecycle/deadline owner.
+                // drain, and triggers pre-reserved ClosePseudoConsole helper
+                // without spawning threads or locking hpcon_guard on the
+                // lifecycle/deadline owner.
                 self.pty.begin_closing();
                 Ok(())
             },
@@ -245,17 +232,6 @@ impl ProcessSupervisor for WindowsProcessSupervisor {
             "QueryInformationJobObject saturated after 3 buffer-growth retries"
                 .to_string(),
         )
-    }
-
-    fn pending_waits(&self) -> Vec<Arc<(Mutex<bool>, Condvar)>> {
-        let mut waits = self
-            .helper_waits
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        waits.extend(self.pty.pending_waits());
-        waits.extend(self.writer.pending_waits());
-        waits
     }
 }
 

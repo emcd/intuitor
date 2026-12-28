@@ -288,9 +288,10 @@ fn run_blocking_spawn(
             pty_control.begin_closing();
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
-            let extra = pty_control.pending_waits();
-            let def = super::manager_teardown::reclaim_extra_waits(
-                permit, extra, dl,
+            let def = super::manager_teardown::reclaim_work_tracker(
+                permit,
+                pty_control.work_tracker(),
+                dl,
             );
             return (Err(e), def);
         },
@@ -301,12 +302,10 @@ fn run_blocking_spawn(
         let dl = effective_cleanup_deadline(&registry, shutdown_timeout_ms);
         let def = abort_vt_and_reclaim(
             &pty_control,
-            &pty_writer,
             &cancel,
             &mailbox,
             None,
             &vt_thread,
-            Vec::new(),
             permit,
             dl,
         );
@@ -328,12 +327,10 @@ fn run_blocking_spawn(
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
                 &pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 None,
                 &vt_thread,
-                Vec::new(),
                 permit,
                 dl,
             );
@@ -354,12 +351,10 @@ fn run_blocking_spawn(
         let dl = effective_cleanup_deadline(&registry, shutdown_timeout_ms);
         let def = abort_vt_and_reclaim(
             &pty_control,
-            &pty_writer,
             &cancel,
             &mailbox,
             Some(&reader_thread),
             &vt_thread,
-            Vec::new(),
             permit,
             dl,
         );
@@ -403,21 +398,15 @@ fn run_blocking_spawn(
             verified_group.then_some(pid),
             supervisor.unwrap_or(default_supervisor),
         ),
-        Ok(SpawnOutcome::ExecFailed {
-            phase,
-            os_error,
-            pending_waits,
-        }) => {
+        Ok(SpawnOutcome::ExecFailed { phase, os_error }) => {
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
                 &pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
-                pending_waits,
                 permit,
                 dl,
             );
@@ -436,17 +425,15 @@ fn run_blocking_spawn(
                 def,
             );
         },
-        Ok(SpawnOutcome::Cancelled { pending_waits }) => {
+        Ok(SpawnOutcome::Cancelled) => {
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
                 &pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
-                pending_waits,
                 permit,
                 dl,
             );
@@ -457,12 +444,10 @@ fn run_blocking_spawn(
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
                 &pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
-                Vec::new(),
                 permit,
                 dl,
             );
@@ -493,7 +478,6 @@ fn run_blocking_spawn(
                     signal: Some(signal),
                 }),
                 pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
@@ -527,7 +511,6 @@ fn run_blocking_spawn(
                 verified_group.then_some(pid),
                 None,
                 pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
@@ -552,12 +535,10 @@ fn run_blocking_spawn(
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
                 &pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
-                Vec::new(),
                 permit,
                 dl,
             );
@@ -580,7 +561,6 @@ fn run_blocking_spawn(
             verified_pgid,
             initial_exit,
             pty_control,
-            &pty_writer,
             &cancel,
             &mailbox,
             Some(&reader_thread),
@@ -635,7 +615,6 @@ fn run_blocking_spawn(
                 verified_pgid,
                 initial_exit,
                 pty_control,
-                &pty_writer,
                 &cancel,
                 &mailbox,
                 &reader_thread,
@@ -664,8 +643,6 @@ fn run_blocking_spawn(
         pid: child_pid,
         created_at: created_at.clone(),
         pty: pty_control,
-        writer: pty_writer,
-        supervisor,
         cancel,
         mailbox,
         activity_rx,
