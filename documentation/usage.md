@@ -4,7 +4,7 @@ This guide covers CLI options, `intuitor.toml` configuration, execution confinem
 
 ## Installation and Build Notes
 
-Pre-built Linux and macOS release binaries are published on the [GitHub Releases](https://github.com/emcd/intuitor/releases) page and require no local Zig installation.
+Pre-built Linux, macOS, and Windows release binaries are published on the [GitHub Releases](https://github.com/emcd/intuitor/releases) page and require no local Zig installation.
 
 Building the default `runtime` feature from source requires Rust 1.98+ and [Zig 0.15.x](https://ziglang.org/) on `PATH` (used by `libghostty-vt-sys` to compile `libghostty-vt`):
 
@@ -116,6 +116,15 @@ argument-regex = "^(-c|--cmd)$"
 3. **Global deny precedence:** Every `[[deny-commands]]` entry is evaluated across all requests. If all specified predicates on a deny entry match, the request is denied even if an allow grant matched. A bare `command = "vim"` deny rule also binds the startup trusted-`PATH` target so explicit invocations of that canonical path are denied.
 4. **Canonical `cwd` containment:** Runtime `cwd` values and `--cd-constraint` / `cd-constraints` roots are canonicalized; symlinks escaping a granted root are refused. When `cd-constraints` are set, the effective launch directory (including when `cwd` is omitted) must resolve inside a granted root.
 5. **Trust boundary:** Execution confinement governs only what Intuitor spawns and with what initial arguments, directory, and environment. It is not an OS sandbox; admitted interactive processes execute with Intuitor's host user privileges.
+
+### Windows Confinement and Environment Notes
+
+On Windows (Windows 10 1809 / Server 2019 and later, `x86_64` and `arm64`), Intuitor runs sessions inside Win32 ConPTY atomically attached to a non-breakaway Job Object (`PROC_THREAD_ATTRIBUTE_JOB_LIST` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`):
+
+- **Native PE executables only:** Only genuine Windows PE binaries (`.exe` / `.com` with verified `MZ` + `PE\0\0` headers) are eligible for direct `CreateProcessW` launch. Batch and script files (`.bat`, `.cmd`, `.ps1`) are refused fail-closed so `cmd.exe` is never invoked implicitly; operators who intentionally want a shell must grant `cmd.exe` or `pwsh.exe`/`powershell.exe` explicitly.
+- **`--clear-environment` on Windows:** Because `--clear-environment` starts truly empty without hidden injections, most Windows console executables require `SystemRoot` (and optionally `ComSpec`) to initialize cleanly. Pass `--inherit-envvar SystemRoot` (and `--inherit-envvar PATH` when resolving bare command names) alongside `--clear-environment`.
+- **Paths and environment keys:** Drive-relative paths (`C:foo`), Win32 device paths (`\\.\...`, `\\?\GLOBALROOT\...`), reserved DOS device names, NTFS directory junctions escaping `cd-constraints`, and case-colliding runtime `env` keys (`Path` + `PATH`) are refused fail-closed. Environment variable lookup and deduplication are case-insensitive on Windows.
+- **Signals on `close_session`:** `SIGINT` writes `Ctrl+C` (`0x03`) asynchronously, `SIGTERM` and `SIGHUP` close the pseudo-console (`CTRL_CLOSE_EVENT`) asynchronously without blocking deadline escalation, and `SIGKILL` (or grace-window expiry) terminates the entire Job Object (`TerminateJobObject`).
 
 ## Color Schemes and Fonts
 

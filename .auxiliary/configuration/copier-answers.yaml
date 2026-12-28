@@ -22,6 +22,7 @@ gh_owner: emcd
 operating_systems:
 - linux
 - macos
+- windows
 platform_exclusions:
 - macos:x86_64
 project_name: intuitor

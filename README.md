@@ -19,7 +19,7 @@ Intuitor runs interactive terminal programs inside headless pseudo-tty sessions 
 
 ## Installation 📦
 
-Download a pre-built Linux or macOS binary from the [GitHub Releases](https://github.com/emcd/intuitor/releases) page (no local Zig toolchain required).
+Download a pre-built Linux, macOS, or Windows binary from the [GitHub Releases](https://github.com/emcd/intuitor/releases) page (no local Zig toolchain required).
 
 To build and install the full server from source via Cargo, ensure [Zig 0.15.x](https://ziglang.org/) is available on `PATH` (required by `libghostty-vt-sys`; on macOS, Zig 0.15.2 currently requires Xcode 26.3 or earlier — see the [Usage Guide](https://github.com/emcd/intuitor/blob/master/documentation/usage.md#installation-and-build-notes)):
 

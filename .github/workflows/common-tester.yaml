@@ -48,7 +48,7 @@ jobs:
             dev|release) ;;
             *) echo "invalid cargo-profile: ${profile} (want dev or release)" >&2; exit 1;;
           esac
-          allowed_platforms='[{"os":"linux","cpu":"x86_64","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"os":"linux","cpu":"arm64","runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"},{"os":"macos","cpu":"x86_64","runner":"macos-26-intel","target":"x86_64-apple-darwin"},{"os":"macos","cpu":"arm64","runner":"macos-26","target":"aarch64-apple-darwin"}]'
+          allowed_platforms='[{"os":"linux","cpu":"x86_64","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"os":"linux","cpu":"arm64","runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"},{"os":"macos","cpu":"x86_64","runner":"macos-26-intel","target":"x86_64-apple-darwin"},{"os":"macos","cpu":"arm64","runner":"macos-26","target":"aarch64-apple-darwin"},{"os":"windows","cpu":"x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc"},{"os":"windows","cpu":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]'
           validated="$(printf '%s' "${INPUT_PLATFORMS}" | jq -sc --argjson allowed "${allowed_platforms}" 'if length != 1 then error("platforms must be exactly one JSON value") else .[0] end | if type != "array" or length == 0 then error("platforms must be a nonempty JSON array") else . end | map(if type != "object" or keys != ["cpu","os","runner","target"] or ([.os,.cpu,.runner,.target] | map(type)) != ["string","string","string","string"] then error("each platform must be exactly {os, cpu, runner, target} strings") elif IN($allowed[]) | not then error("unsupported platform tuple") else {os, cpu, runner, target} end)')" || { echo 'platforms validation failed' >&2; exit 1; }
           echo "platforms=${validated}" >>${GITHUB_OUTPUT}
           echo "cargo-profile=${profile}" >>${GITHUB_OUTPUT}
@@ -171,13 +171,13 @@ jobs:
 
       - name: Test (Dev, Runtime)
         if: ${{ inputs.cargo-profile == 'dev' }}
-        run: cargo nextest run --locked --no-fail-fast --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
+        run: cargo nextest run --locked --no-fail-fast --no-tests=fail --config-file .auxiliary/configuration/nextest.toml
 
       - name: Test (Release, Runtime)
         if: ${{ inputs.cargo-profile == 'release' }}
         env:
           RUST_BACKTRACE: '1'
-        run: cargo nextest run --release --locked --no-fail-fast --no-tests=warn --config-file .auxiliary/configuration/nextest.toml
+        run: cargo nextest run --release --locked --no-fail-fast --no-tests=fail --config-file .auxiliary/configuration/nextest.toml
 
       - name: Test Doctests (Dev, Runtime)
         if: ${{ inputs.has-library && inputs.cargo-profile == 'dev' }}
