@@ -7,7 +7,7 @@
 
 📷 **A camera obscura for terminals** — an MCP server for interactive headless terminal control and deterministic screenshots.
 
-Intuitor runs interactive terminal programs inside headless pseudo-tty sessions and renders pixel-exact screenshots alongside grounded plain text and viewport metadata. Vision-capable agents can inspect layout, color, borders, cursors, and [Kitty graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) without guessing from raw escape streams or relying on host GPU drivers.
+Intuitor runs interactive terminal programs inside headless pseudo-tty sessions and renders pixel-exact screenshots alongside grounded plain text and viewport metadata. Vision-capable agents can inspect layout, color, borders, cursors, and [Kitty graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) without guessing from raw escape streams or relying on host GPU drivers. Inspired by [pty-mcp-server](https://github.com/so2liu/pty-mcp-server).
 
 ## Key Features ⭐
 
