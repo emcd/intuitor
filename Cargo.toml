@@ -13,14 +13,14 @@ categories = ["command-line-utilities", "development-tools"]
 edition = "2024"
 rust-version = "1.98"
 include = [
-  "src/**",
-  "data/**",
-  "Cargo.toml",
-  "Cargo.lock",
-  "CHANGELOG.md",
-  "README.md",
-  "LICENSE.txt",
-  "documentation/**",
+  "/src/**",
+  "/data/**",
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/CHANGELOG.md",
+  "/README.md",
+  "/LICENSE.txt",
+  "/documentation/**",
 ]
 
 [workspace]
