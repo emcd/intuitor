@@ -26,8 +26,8 @@ use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::configuration::confinement_win::is_native_pe_executable;
@@ -419,6 +419,13 @@ pub(super) fn spawn_direct_windows_with_hooks(
 
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    // Set STARTF_USESTDHANDLES with NULL handles so CreateProcessW NEVER
+    // propagates the parent's redirected stdio pipes (e.g., MCP JSON-RPC
+    // stdout) into the child and instead binds stdio cleanly to ConPTY.
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = ptr::null_mut();
+    si.StartupInfo.hStdOutput = ptr::null_mut();
+    si.StartupInfo.hStdError = ptr::null_mut();
     si.lpAttributeList = attr_list.as_ptr();
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
