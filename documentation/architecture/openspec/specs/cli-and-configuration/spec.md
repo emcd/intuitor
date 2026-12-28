@@ -97,20 +97,24 @@ Two partial grants MUST NEVER be combined to authorize a single request.
 **Exact matching subjects, quantifiers, and executable binding:**
 - **Command matching and executable binding:**
   - Empty `command` or any NUL byte MUST be rejected.
-  - A **bare command** (containing no path separator) SHALL resolve solely
-    against **absolute** existing directory entries in the server's trusted
-    baseline `PATH` (ignoring empty entries and all relative entries such as
-    `"."`, `"bin"`, or `"../bin"`, ignoring caller `cwd`, and NEVER consulting
-    runtime `env.PATH`), canonicalize to an existing executable file, and pass
-    that **resolved absolute executable path** to Intuitor's direct Unix
-    `execve` launch path so launch is unaffected by child `cwd` or runtime
-    `PATH` changes. If no executable is found in any absolute entry of trusted
-    baseline `PATH` (or baseline `PATH` is absent/empty), the spawn MUST fail
-    before exec without fallback.
-  - A **path-bearing command** (containing `/` on Unix or `/` / `\` on Windows)
-    SHALL resolve relative paths against the single canonicalized effective
-    `cwd` (below), canonicalize to an existing executable file, and fail closed
-    if resolution fails.
+  - A **bare command** (containing no path separator, and on Windows containing
+    no drive prefix such as `C:` or `C:foo`) SHALL resolve solely against
+    **absolute** existing directory entries in the server's trusted baseline
+    `PATH` (ignoring empty entries and all relative entries such as `"."`,
+    `"bin"`, or `"../bin"`, ignoring caller `cwd`, and NEVER consulting runtime
+    `env.PATH`), canonicalize to an existing executable file, and pass that
+    **resolved absolute executable path** to Intuitor's direct launch path
+    (Unix `execve` or Windows `CreateProcessW`) so launch is unaffected by
+    child `cwd` or runtime `PATH` changes. If no executable is found in any
+    absolute entry of trusted baseline `PATH` (or baseline `PATH` is
+    absent/empty), the spawn MUST fail before exec without fallback.
+  - A **path-bearing command** (containing `/` on Unix, or `/` or `\` on
+    Windows) SHALL resolve relative paths against the single canonicalized
+    effective `cwd` (below), canonicalize to an existing executable file, and
+    fail closed if resolution fails. On Windows, drive-relative paths lacking a
+    root separator (`<Drive>:<non-separator>`, e.g., `C:foo`) MUST be rejected
+    fail-closed with `confinement_denied` (never treated as bare and never
+    resolved against ambient per-drive `cwd`).
   - **UTF-8 representability:** If any canonicalized executable path or
     canonicalized `cwd` cannot be represented as valid UTF-8 when evaluated
     against policy rules, the request MUST fail closed with
@@ -119,12 +123,13 @@ Two partial grants MUST NEVER be combined to authorize a single request.
     MUST select bare-name vs canonical-path matching via explicit keys rather
     than inspecting whether a regex string contains `/` (so patterns such as
     `^[^/]+$` stay unambiguously bare-name matchers):
-    - `command`: exact bare command name (MUST NOT contain path separators;
-      rejected at startup if it does).
+    - `command`: exact bare command name (MUST NOT contain path separators or,
+      on Windows, a drive prefix; rejected at startup if it does).
     - `command-path`: explicit path-bearing literal (MUST contain a path
-      separator; relative literals resolve against startup `-C`, canonicalize
-      at startup, and MUST be valid UTF-8, failing closed at startup if
-      missing, uncanonicalizable, or non-UTF-8).
+      separator and MUST NOT be a Windows drive-relative path; relative
+      literals resolve against startup `-C`, canonicalize at startup, and MUST
+      be valid UTF-8, failing closed at startup if missing, uncanonicalizable,
+      or non-UTF-8).
     - `command-regex` (and CLI `--command-regex`): full-match regex
       (`\A(?:<PATTERN>)\z`, `multi_line(false)`, `dot_matches_new_line(false)`)
       against the bare command subject.
@@ -154,15 +159,16 @@ Two partial grants MUST NEVER be combined to authorize a single request.
       - `command-path` and `command-path-regex` match against the canonical
         resolved executable path (covering both path-bearing requests and bare
         requests resolving to that canonical path).
-  - **Qualified launch & filesystem stability assumption (v1):** On Unix,
-    Intuitor launches the resolved canonical executable directly via `execve`
-    (zero `ENOEXEC` shell fallback, zero implicit `SHELL` injection, zero
-    `$HOME` cwd substitution, zero post-fork unsafe `/dev/fd` work). Because
-    `execve` launches by pathname rather than open file descriptor
-    (`fexecve`/`O_PATH`), passing the resolved canonical executable path and
-    canonical `cwd` additionally assumes that the trusted executable, its
+  - **Qualified launch & filesystem stability assumption:** On Unix, Intuitor
+    launches the resolved canonical executable directly via `execve` (zero
+    `ENOEXEC` shell fallback, zero implicit `SHELL` injection, zero `$HOME` cwd
+    substitution, zero post-fork unsafe `/dev/fd` work); on Windows, Intuitor
+    launches verified native PE executables directly via `CreateProcessW`
+    (zero implicit `cmd.exe` dispatch). Because launch binds by pathname rather
+    than open file descriptor, passing the resolved verified executable path
+    and verified `cwd` additionally assumes that the trusted executable, its
     ancestor directories, and the resolved `cwd` are not concurrently replaced
-    between policy evaluation and `execve`. Operators defending against
+    between policy evaluation and launch. Operators defending against
     concurrent local path replacement MUST ensure trusted `PATH` directories
     and allowed roots are not writable by untrusted actors.
 - **Working directory (`-C`/`--cd`/`--cwd`, `--allow-cd`, `--cd-constraint`):**
@@ -170,9 +176,10 @@ Two partial grants MUST NEVER be combined to authorize a single request.
   - Every spawn has an **effective canonical `cwd`**: if runtime `cwd` is
     supplied on `spawn_session`, it MUST exist, be a directory, and
     canonicalize cleanly (any non-existent path, non-directory, broken symlink,
-    NUL byte, non-UTF-8 canonical path, or failed canonicalization MUST fail
-    closed with `confinement_denied` before exec); if runtime `cwd` is omitted,
-    the effective canonical `cwd` is the canonicalized startup `-C` directory.
+    NUL byte, non-UTF-8 canonical path, Windows drive-relative path, or failed
+    canonicalization MUST fail closed with `confinement_denied` before exec);
+    if runtime `cwd` is omitted, the effective canonical `cwd` is the
+    canonicalized startup `-C` directory.
   - `--allow-cd` and repeatable `--cd-constraint <PATH>` (mutually exclusive;
     and equivalently `allow-cd` / `cd-constraints` on `[[allow-commands]]`)
     govern the effective launch directory; relative constraint paths resolve
@@ -184,9 +191,9 @@ Two partial grants MUST NEVER be combined to authorize a single request.
     **at or below** (exact match or strict path-component descendant of) at
     least one canonicalized constraint root. Thus if startup `-C` lies outside
     the constraint root(s), omitting `cwd` MUST be rejected with
-    `confinement_denied`, and any symlink inside an allowed root whose
-    canonical target resolves outside all granted roots MUST be rejected with
-    `confinement_denied`.
+    `confinement_denied`, and any symlink (or Windows NTFS junction) inside an
+    allowed root whose canonical target resolves outside all granted roots MUST
+    be rejected with `confinement_denied`.
   - Under `--allow-cd` or `allow-cd = true`, omitted `cwd` (startup `-C`) and
     any existing canonicalizable runtime `cwd` are permitted.
   - When neither `allow-cd` nor `cd-constraints` is configured on the active
@@ -194,7 +201,8 @@ Two partial grants MUST NEVER be combined to authorize a single request.
     any explicit runtime `cwd` override is rejected with `confinement_denied`.
   - The **same single resolved canonical effective `cwd`** SHALL be used
     consistently for CLI/TOML allow and deny `cd` predicates, relative
-    path-bearing executable resolution, and child `chdir` during launch.
+    path-bearing executable resolution, and child working-directory binding
+    during launch.
 - **Arguments (`--allow-arguments`, `--arguments-regex`, and deny matchers):**
   - Omitted `args` (`None`) and empty `args` (`[]`) represent zero runtime
     arguments and are evaluated identically.
@@ -353,6 +361,134 @@ requests.
   and a caller invokes `spawn_session` with `command = "sh"` and `cwd = "/etc"`
 - **THEN** the server rejects the call with `confinement_denied` without
   spawning any process
+
+### Requirement: Windows Execution Confinement, Path Normalization, and Case-Insensitive Environment Semantics
+On Windows, execution confinement SHALL preserve single-complete-grant
+authorization, global `[[deny-commands]]` precedence, startup canonicalization,
+and fail-closed default-deny behavior while enforcing Windows-native path,
+executable, and environment semantics:
+- **Drive-relative refusal & device rejection:** Drive-relative paths lacking a
+  root separator (`<Drive>:<non-separator>`, e.g., `C:foo`) in `command`,
+  `cwd`, or config path fields MUST fail closed with `confinement_denied` (or
+  startup error) without consulting ambient per-drive `cwd` (`=C:`). Raw Win32
+  device paths (`\\.\...`, `\\?\GLOBALROOT\...`), reserved DOS device names,
+  NUL bytes, and non-UTF-8 canonical paths MUST fail closed with
+  `confinement_denied`.
+- **Comparison-only prefix stripping with round-trip launch verification:**
+  Stripping `\\?\<Drive>:\...` to `<DRIVE>:\...` (uppercase drive letter) and
+  `\\?\UNC\<server>\<share>\...` to `\\<server>\<share>\...` SHALL serve
+  strictly as the policy comparison representation. The exact path passed to
+  `CreateProcessW(lpApplicationName)` and `lpCurrentDirectory` MUST denote the
+  identical verified canonical object (requiring round-trip canonicalization
+  equivalence `canonicalize(launch_path) == verified_canonical`, or failing
+  closed with `confinement_denied` for non-round-tripping paths such as
+  `> MAX_PATH`, trailing dots/spaces, or ambiguous device names).
+- **Per-directory case-sensitivity & native equivalence (no Unicode-folding spoofing):**
+  Unconditional case-folding or regex Unicode simple case-folding MUST NOT be
+  used on Windows allow grants, because Windows NTFS directories can be marked
+  case-sensitive (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`) AND regex Unicode simple
+  folding does not equal Windows filesystem equivalence (e.g., Unicode Kelvin
+  sign `U+212A` `K` folds to ASCII `K`/`k` under regex Unicode folding, whereas
+  NTFS does not equate `U+212A` with `K`).
+  - For **exact allow grants** (`cd-constraints` root ancestry and exact
+    `command-path` equality): drive letters compare case-insensitively, exact
+    UTF-16 component matches succeed, and non-exact equivalence is permitted
+    ONLY via verified native Windows filesystem equivalence (containing
+    directory positively verified case-insensitive via
+    `NtQueryInformationFile(..., FileCaseSensitiveInformation)` with
+    `FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0`, paired with native OS identity
+    equivalence via `GetFileInformationByHandleEx(FileIdInfo)` or
+    `CompareStringOrdinal` — NEVER Unicode simple folding); if a directory is
+    case-sensitive or unproven, exact case-sensitive matching is required.
+  - For **`[[deny-commands]]`** (`command`, `command-path`, `cd-constraints`):
+    match exact OR native case-folded so a deny rule never misses a case
+    variant.
+- **Native-executable-only bare `PATH` resolution:** Bare command resolution
+  SHALL search only **absolute** existing directory entries in the server's
+  trusted baseline `PATH` (split on `;`, ignoring empty and relative entries),
+  probing `<name>` (if ending case-insensitively in `.exe` or `.com`),
+  `<name>.exe`, and `<name>.com`, and validating PE magic headers (`MZ` +
+  `PE\0\0`). Batch and script files (`.bat`, `.cmd`, `.ps1`) MUST NOT resolve
+  as bare executables or pass path-bearing executable validation.
+- **Conservative ASCII allow regexes, dual exact-or-folded deny regexes, & envvar matching:**
+  - On Windows, `[[deny-commands]]` exact bare `command` SHALL match
+    case-insensitively against the requested bare name (with or without
+    `.exe`/`.com`), the canonical basename (with or without `.exe`/`.com`), and
+    the startup baseline-`PATH` canonical target.
+  - On Windows, **allow-grant** `command-regex` and `command-path-regex` SHALL
+    require **exact (case-sensitive)** matching by default, and MAY apply
+    automatic **ASCII-only** case-insensitive matching (NEVER Unicode simple
+    folding, so `U+212A` never folds to `K`) ONLY when BOTH (a) the matched
+    baseline `PATH` directory (for `command-regex`) or full canonical ancestry
+    excluding drive letter (for `command-path-regex`) is positively verified
+    case-insensitive (`FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0`), AND (b) the
+    subject is pure ASCII; for any non-ASCII subject or any
+    case-sensitive/unproven directory, exact case-sensitive matching is
+    required.
+  - On Windows, **`[[deny-commands]]`** `command-regex`, `command-path-regex`,
+    and `envvar-regex` SHALL evaluate **exact OR folded**: compile both the
+    exact anchored pattern `\A(?:<PATTERN>)\z` and the folded pattern with
+    outer `case_insensitive(true)` (preserving local inline flags such as
+    `(?-i:...)` within `<PATTERN>`), triggering denial if EITHER branch
+    matches so negated character classes (e.g., `[^a]` matching `"A"` via the
+    exact branch) cannot lose exact matches under folding, while
+    `arguments-regex` and `argument-regex` remain case-sensitive.
+  - On Windows, baseline and runtime environment variable names SHALL be
+    deduplicated and matched case-insensitively (e.g., `Path` and `PATH` refer
+    to the same variable); a runtime `env` object containing two distinct keys
+    that collide case-insensitively MUST be rejected before launch.
+
+#### Scenario: Dual exact-or-folded Windows deny rules catch case variants and negated-class exact matches
+- **WHEN** an otherwise-permitting allow grant is active (positive allow
+  control) and separate isolated `[[deny-commands]]` cases configure:
+  (a) exact bare `command = "cmd"` tested against `CMD`, `CMD.EXE`, and
+  `c:\Windows\System32\CMD.EXE`;
+  (b) `command-regex = "^cmd$"` tested against bare `CMD`, and independently
+  `command-regex = "^cmd[.]exe$"` tested against `CMD.EXE` and
+  `c:\Windows\System32\CMD.EXE` (preserving existing bare/basename subjects
+  with suffix);
+  (c) `command-regex = "^[^a]+$"` tested against bare `"A"`; and
+  (d) an inline-scoped pattern such as `(?-i:...)`
+- **THEN** each isolated deny case rejects its target with `confinement_denied`
+  while the unblocked positive allow control succeeds, preserving exact matches
+  under negated character classes alongside folded case-variant matches
+
+#### Scenario: Case-sensitive directory and Unicode Kelvin-sign controls refuse unintended allow matches
+- **WHEN** (a) an allow-only policy grants exact `command-path`,
+  `command-path-regex`, or bare `command-regex` for lowercase `tool.exe` in a
+  case-sensitive or unproven Windows directory containing distinct `Tool.exe`,
+  OR (b) an allow-only policy grants ASCII `command-path` or
+  `command-path-regex` for `C:\cidir\k.exe` in a verified case-insensitive
+  directory and a caller requests `C:\cidir\K.exe` (Unicode Kelvin sign
+  `U+212A`)
+- **THEN** both `Tool.exe` and `K.exe` fail closed with `confinement_denied`
+  (tested in isolation without any deny rule masking the allow evaluation)
+
+#### Scenario: Drive-relative and non-round-tripping Windows paths are refused fail-closed
+- **WHEN** a caller requests `command = "C:tool.exe"`, `cwd = "C:subdir"`, or
+  a path whose stripped form does not round-trip to the verified canonical
+  object
+- **THEN** the request is rejected with `confinement_denied` without consulting
+  ambient per-drive `cwd` or launching a different object
+
+#### Scenario: NTFS directory junction escaping a Windows cd-constraint root is refused
+- **WHEN** `--cd-constraint C:\workspace` is configured and `C:\workspace\link`
+  is an NTFS junction targeting `C:\outside`
+- **THEN** `spawn_session` with `cwd = "C:\\workspace\\link"` canonicalizes to
+  `C:\outside` and fails closed with `confinement_denied`
+
+#### Scenario: Case-colliding Windows runtime env keys are rejected and envvar matching is case-insensitive
+- **WHEN** `--clear-environment --inherit-envvar PATH` is set on Windows where
+  the ambient variable is named `Path`
+- **THEN** `Path` is inherited cleanly, and a runtime `env` payload containing
+  both `Path` and `PATH` is rejected before launch
+
+#### Scenario: Batch files are rejected by Windows bare and path-bearing resolution
+- **WHEN** a directory on trusted baseline `PATH` contains `helper.cmd` or
+  `helper.bat` (and no `helper.exe`/`helper.com`)
+- **THEN** bare `spawn_session(command = "helper")` and path-bearing
+  `spawn_session(command = "C:\\dir\\helper.cmd")` both fail closed before
+  launch
 
 ### Requirement: Pure Stdout and Diagnostics Isolation
 The server MUST NEVER write diagnostic logs, startup errors, or child PTY
