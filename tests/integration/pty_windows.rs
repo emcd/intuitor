@@ -610,9 +610,15 @@ fn windows_mcp_stdio_end_to_end_screenshot_capture() {
     );
     assert_ne!(shot["result"]["isError"], json!(true), "{shot}");
     let content = shot["result"]["content"].as_array().expect("content array");
-    assert_eq!(content.len(), 2, "expected metadata + inline image blocks");
+    assert_eq!(content.len(), 2, "expected inline image + metadata blocks");
+    assert_eq!(content[0]["type"], json!("image"));
+    assert_eq!(content[0]["mimeType"], json!("image/png"));
+    assert!(
+        content[0]["data"].as_str().is_some_and(|s| !s.is_empty()),
+        "inline image block must carry base64 PNG data"
+    );
     let meta: Value =
-        serde_json::from_str(content[0]["text"].as_str().unwrap())
+        serde_json::from_str(content[1]["text"].as_str().expect("meta text"))
             .expect("shot meta");
     let artifact_path = meta["image"]["path"].as_str().expect("image path");
     let png_bytes = fs::read(artifact_path).expect("read cached png");
