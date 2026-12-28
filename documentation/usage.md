@@ -18,6 +18,8 @@ On macOS, Zig 0.15.2's internal Mach-O linker fails against Xcode 26.4+ SDKs (`m
 DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer cargo build --release
 ```
 
+On Windows with Visual Studio 2026 / MSVC `14.52+` toolsets, MSVC's `<yvals_core.h>` requires Clang 22+ (`STL1000`) while Zig 0.15.2 bundles Clang 20. Either install an earlier MSVC `14.4x` toolset or define `_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` in Zig 0.15.2's `lib/include/yvals_core.h` wrapper before `#include_next <yvals_core.h>` (automated in `.github/actions/setup-build-env/action.yml` for CI).
+
 To embed only the pure-Rust capture engine (`intuitor::capture`) and configuration modules in another Rust crate without requiring Zig, disable default features:
 
 ```sh

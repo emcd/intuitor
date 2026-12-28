@@ -26,7 +26,7 @@ pub use confinement::{
 pub use file::{
     AllowCommandRule, CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR,
     DEFAULT_CONFIG_FILENAME, DenyCommandRule, FileConfiguration,
-    load_file_configuration, resolve_directories,
+    load_file_configuration, resolve_directories, resolve_directory,
 };
 pub use logging::initialize_logging;
 
@@ -209,38 +209,37 @@ impl Configuration {
         isolate_approots_env: bool,
     ) -> Result<Self, ConfigurationError> {
         let env_ref = isolate_approots_env.then_some(ambient_env);
-        let initial_dirs = resolve_directories(
-            options.cache_directory.as_deref(),
+        let configuration_directory = resolve_directory(
+            approots::DirectoryClass::Configuration,
             options.configuration_directory.as_deref(),
             Some(process_cwd),
             env_ref,
         )?;
         let (file_cfg, loaded_config_file) = load_file_configuration(
             options.config.as_deref(),
-            &initial_dirs.configuration_directory,
+            &configuration_directory,
         )?;
         let env_cache_set = if isolate_approots_env {
             ambient_env.contains_key(CACHE_DIRECTORY_ENVVAR)
         } else {
             std::env::var_os(CACHE_DIRECTORY_ENVVAR).is_some()
         };
-        let cache_directory = match (
+        let explicit_cache = match (
             options.cache_directory.as_deref(),
             env_cache_set,
             file_cfg.cache_directory.as_deref(),
         ) {
-            (Some(_), _, _) | (None, true, _) => initial_dirs.cache_directory,
-            (None, false, Some(file_cache)) => {
-                let dirs = resolve_directories(
-                    Some(file_cache),
-                    options.configuration_directory.as_deref(),
-                    Some(process_cwd),
-                    env_ref,
-                )?;
-                dirs.cache_directory
-            },
-            (None, false, None) => initial_dirs.cache_directory,
+            (Some(cli_cache), _, _) => Some(cli_cache),
+            (None, true, _) => None,
+            (None, false, Some(file_cache)) => Some(file_cache),
+            (None, false, None) => None,
         };
+        let cache_directory = resolve_directory(
+            approots::DirectoryClass::Cache,
+            explicit_cache,
+            Some(process_cwd),
+            env_ref,
+        )?;
 
         let sessions_max = options
             .sessions_max
@@ -348,7 +347,7 @@ impl Configuration {
         Ok(Self {
             sessions_max,
             cache_directory,
-            configuration_directory: initial_dirs.configuration_directory,
+            configuration_directory,
             loaded_config_file,
             font_path,
             font_size,

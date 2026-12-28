@@ -122,19 +122,19 @@ pub struct DenyCommandRule {
     pub envvar_regex: Option<String>,
 }
 
-/// Resolves cache and configuration directories using `approots` with
-/// precedence `CLI > env > platform`.
+/// Resolves a single `approots` directory class (`Cache` or `Configuration`)
+/// with precedence `CLI > env > platform`.
 ///
 /// # Errors
 ///
 /// Returns [`ConfigurationError::DirectoryResolution`] if `approots` fails to
-/// resolve either directory class.
-pub fn resolve_directories(
-    explicit_cache: Option<&Path>,
-    explicit_configuration: Option<&Path>,
+/// resolve the requested directory class.
+pub fn resolve_directory(
+    class: DirectoryClass,
+    explicit: Option<&Path>,
     origin: Option<&Path>,
     env: Option<&BTreeMap<String, String>>,
-) -> Result<ResolvedDirectories, ConfigurationError> {
+) -> Result<PathBuf, ConfigurationError> {
     let mut resolver = Resolver::new("intuitor")
         .map_err(|source| {
             ConfigurationError::DirectoryResolution(source.to_string())
@@ -151,23 +151,39 @@ pub fn resolve_directories(
         }
         resolver = resolver.assign_environment(approots_env);
     }
-    let cache = resolver
-        .resolve(DirectoryClass::Cache, explicit_cache, origin)
-        .map_err(|source| {
-            ConfigurationError::DirectoryResolution(source.to_string())
-        })?;
-    let configuration = resolver
-        .resolve(
-            DirectoryClass::Configuration,
-            explicit_configuration,
-            origin,
-        )
-        .map_err(|source| {
-            ConfigurationError::DirectoryResolution(source.to_string())
-        })?;
+    let resolved =
+        resolver
+            .resolve(class, explicit, origin)
+            .map_err(|source| {
+                ConfigurationError::DirectoryResolution(source.to_string())
+            })?;
+    Ok(resolved.path)
+}
+
+/// Resolves cache and configuration directories using `approots` with
+/// precedence `CLI > env > platform`.
+///
+/// # Errors
+///
+/// Returns [`ConfigurationError::DirectoryResolution`] if `approots` fails to
+/// resolve either directory class.
+pub fn resolve_directories(
+    explicit_cache: Option<&Path>,
+    explicit_configuration: Option<&Path>,
+    origin: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+) -> Result<ResolvedDirectories, ConfigurationError> {
+    let cache_directory =
+        resolve_directory(DirectoryClass::Cache, explicit_cache, origin, env)?;
+    let configuration_directory = resolve_directory(
+        DirectoryClass::Configuration,
+        explicit_configuration,
+        origin,
+        env,
+    )?;
     Ok(ResolvedDirectories {
-        cache_directory: cache.path,
-        configuration_directory: configuration.path,
+        cache_directory,
+        configuration_directory,
     })
 }
 

@@ -31,3 +31,30 @@ runs:
       uses: mlugg/setup-zig@v2
       with:
         version: 0.15.2
+
+    - name: Allow Zig 0.15.2 Clang Against Newer MSVC STL (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        # Zig 0.15.2 bundles Clang 20, while Visual Studio 18 / MSVC 14.52+
+        # headers assert __clang_major__ >= 22 (STL1000) unless
+        # _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH is defined. Patch only the
+        # runner-local Zig wrapper header before #include_next <yvals_core.h>.
+        $zigEnv = (& zig env) -join "`n"
+        if ($zigEnv -notmatch 'lib_dir\s*=\s*"([^"]+)"') {
+          throw "Unable to locate Zig lib_dir from zig env"
+        }
+        $libDir = $Matches[1] -replace '\\\\', '\'
+        $hdr = Join-Path $libDir 'include\yvals_core.h'
+        if (-not (Test-Path $hdr)) {
+          throw "Expected Zig wrapper header not found at $hdr"
+        }
+        $text = Get-Content -Raw -Path $hdr
+        if ($text -notmatch '_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH') {
+          $needle = '#define __clang_yvals_core_h'
+          $replacement = "#define __clang_yvals_core_h`n#ifndef _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`n#define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 1`n#endif"
+          $updated = $text.Replace($needle, $replacement)
+          Set-Content -Path $hdr -Value $updated -NoNewline
+          Write-Host "Patched Zig wrapper header: $hdr"
+        }
