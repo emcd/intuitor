@@ -428,9 +428,10 @@ impl SessionManager {
             pixel_height: (u32::from(rows) * metrics.cell_height)
                 .min(u32::from(u16::MAX)) as u16,
         };
-        entry
-            .pty
-            .resize(size)
+        let entry_for_resize = Arc::clone(&entry);
+        tokio::task::spawn_blocking(move || entry_for_resize.pty.resize(size))
+            .await
+            .map_err(|e| PtyError::Io(format!("PTY resize task failed: {e}")))?
             .map_err(|e| PtyError::Io(format!("PTY resize failed: {e}")))?;
         let (tx, rx) = oneshot::channel();
         entry.mailbox.send_command(WorkerCommand::Resize {

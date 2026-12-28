@@ -558,18 +558,19 @@ fn windows_mcp_stdio_end_to_end_screenshot_capture() {
             }
         }),
     );
+    assert_ne!(spawn["result"]["isError"], json!(true), "{spawn}");
     let spawn_text = spawn["result"]["content"][0]["text"]
         .as_str()
         .expect("spawn text");
     let spawn_json: Value =
         serde_json::from_str(spawn_text).expect("spawn payload");
-    let session_id = spawn_json["session_id"]
+    let session_id = spawn_json["session"]["session_id"]
         .as_str()
         .expect("session_id")
         .to_string();
 
     // Wait for expected text.
-    let _wait = send_rpc(
+    let wait = send_rpc(
         &mut stdin,
         &mut reader,
         json!({
@@ -587,6 +588,7 @@ fn windows_mcp_stdio_end_to_end_screenshot_capture() {
             }
         }),
     );
+    assert_ne!(wait["result"]["isError"], json!(true), "{wait}");
 
     // Capture deterministic CPU PNG screenshot (file + inline).
     let shot = send_rpc(
@@ -600,19 +602,19 @@ fn windows_mcp_stdio_end_to_end_screenshot_capture() {
                 "name": "capture_screenshot",
                 "arguments": {
                     "session_id": session_id,
-                    "delivery": "both",
+                    "image_delivery": "both",
                     "format": "png"
                 }
             }
         }),
     );
+    assert_ne!(shot["result"]["isError"], json!(true), "{shot}");
     let content = shot["result"]["content"].as_array().expect("content array");
     assert_eq!(content.len(), 2, "expected metadata + inline image blocks");
     let meta: Value =
         serde_json::from_str(content[0]["text"].as_str().unwrap())
             .expect("shot meta");
-    let artifact_path =
-        meta["artifact"]["path"].as_str().expect("artifact path");
+    let artifact_path = meta["image"]["path"].as_str().expect("image path");
     let png_bytes = fs::read(artifact_path).expect("read cached png");
     assert!(
         png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -622,7 +624,7 @@ fn windows_mcp_stdio_end_to_end_screenshot_capture() {
         .expect("cached screenshot must have protected TokenUser ACL");
 
     // Close session and exit cleanly on stdin EOF.
-    let _close = send_rpc(
+    let close = send_rpc(
         &mut stdin,
         &mut reader,
         json!({
@@ -637,6 +639,7 @@ fn windows_mcp_stdio_end_to_end_screenshot_capture() {
             }
         }),
     );
+    assert_ne!(close["result"]["isError"], json!(true), "{close}");
     drop(stdin);
     let status = child.wait().expect("wait intuitor.exe");
     assert!(status.success(), "intuitor.exe must exit 0 on EOF");

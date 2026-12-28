@@ -95,6 +95,14 @@ fn wait_gate(gate: &(Mutex<bool>, Condvar)) {
     }
 }
 
+struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        open_gate(&self.0);
+    }
+}
+
 async fn wait_until_slots_zero(mgr: &SessionManager) {
     let end = Instant::now() + Duration::from_secs(5);
     while mgr.slot_counts().total() != 0 && Instant::now() < end {
@@ -175,6 +183,7 @@ async fn windows_direct_sigkill_closes_hpcon_once_and_finishes_reader() {
 async fn windows_resume_failure_and_delayed_terminate_retains_slot_charge() {
     let tmp = TempDir::new().expect("tempdir");
     let term_gate = new_gate();
+    let _term_guard = GateGuard(Arc::clone(&term_gate));
     let hooks = Arc::new(WindowsFaultHooks {
         fail_resume: AtomicBool::new(true),
         fail_or_delay_terminate: AtomicBool::new(true),
@@ -217,6 +226,7 @@ async fn windows_pre_resume_cancellation_race_never_runs_child() {
     let marker = tmp.path().join("ran.txt");
     let reached = new_gate();
     let release = new_gate();
+    let _release_guard = GateGuard(Arc::clone(&release));
     let reached_c = Arc::clone(&reached);
     let release_c = Arc::clone(&release);
 
@@ -268,6 +278,7 @@ async fn windows_pre_resume_cancellation_race_never_runs_child() {
 async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
     let tmp = TempDir::new().expect("tempdir");
     let cancel_gate = new_gate();
+    let _cancel_guard = GateGuard(Arc::clone(&cancel_gate));
     let hooks = Arc::new(WindowsFaultHooks {
         delay_cancel_io: AtomicBool::new(true),
         cancel_io_release: Some(Arc::clone(&cancel_gate)),
@@ -318,6 +329,7 @@ async fn windows_blocked_close_console_and_stalled_resize_still_escalate() {
     let tmp_a = TempDir::new().expect("tempdir");
     let close_entered = new_gate();
     let close_release = new_gate();
+    let _close_guard = GateGuard(Arc::clone(&close_release));
     let hooks_a = Arc::new(WindowsFaultHooks {
         close_console_entered: Some(Arc::clone(&close_entered)),
         close_console_release: Some(Arc::clone(&close_release)),
@@ -367,6 +379,7 @@ async fn windows_blocked_close_console_and_stalled_resize_still_escalate() {
     let tmp_b = TempDir::new().expect("tempdir");
     let resize_entered = new_gate();
     let resize_release = new_gate();
+    let _resize_guard = GateGuard(Arc::clone(&resize_release));
     let hooks_b = Arc::new(WindowsFaultHooks {
         resize_entered: Some(Arc::clone(&resize_entered)),
         resize_release: Some(Arc::clone(&resize_release)),
