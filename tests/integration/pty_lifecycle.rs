@@ -281,11 +281,13 @@ async fn saturated_reader_channel_unblocks_immediately_on_close() {
     )
     .expect("open pty");
     let cancel =
-        intuitor::pty::platform::unix::CancelPipe::new().expect("pipe");
+        intuitor::pty::platform::PlatformCancel::new().expect("cancel");
     let mailbox = WorkerMailbox::new(4);
     let reader = intuitor::pty::worker::spawn_pty_reader_thread(
         "sat",
-        pty.reader_fd,
+        intuitor::pty::platform::PlatformPtyReader::from_unix_fd(
+            pty.reader_fd,
+        ),
         Arc::clone(&cancel),
         Arc::clone(&mailbox),
     )

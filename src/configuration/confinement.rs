@@ -17,6 +17,15 @@ use super::confinement_env::{
     resolve_bare_in_baseline_path, resolve_path_bearing_executable,
     validate_injective_tokens,
 };
+use super::confinement_win::{
+    AllowRegex, DualRegex, get_env_value, remove_env_var, upsert_env_var,
+};
+#[cfg(windows)]
+use super::confinement_win::{
+    compare_ordinal_ignore_case, is_ancestry_verified_case_insensitive,
+    windows_allow_path_at_or_below, windows_allow_path_eq,
+    windows_bare_deny_eq, windows_deny_path_at_or_below, windows_deny_path_eq,
+};
 use super::file::FileConfiguration;
 use super::{ColorDepth, ConfigurationError};
 
@@ -39,21 +48,11 @@ pub enum AllowCommandMatcher {
     /// Exact bare command name (matches bare requests only).
     BareExact(String),
     /// Full-match regex against bare command name (bare requests only).
-    BareRegex {
-        /// Original pattern string.
-        pattern: String,
-        /// Anchored full-match regex.
-        compiled: Regex,
-    },
+    BareRegex(AllowRegex),
     /// Canonical UTF-8 executable path (path-bearing requests only).
     PathExact(PathBuf),
     /// Full-match regex against canonical UTF-8 path (path-bearing only).
-    PathRegex {
-        /// Original pattern string.
-        pattern: String,
-        /// Anchored full-match regex.
-        compiled: Regex,
-    },
+    PathRegex(AllowRegex),
 }
 
 /// Command subject matcher on a global `[[deny-commands]]` rule.
@@ -68,21 +67,11 @@ pub enum DenyCommandMatcher {
         startup_path_target: Option<PathBuf>,
     },
     /// Full-match regex matching requested bare name OR canonical basename.
-    BareRegex {
-        /// Original pattern string.
-        pattern: String,
-        /// Anchored full-match regex.
-        compiled: Regex,
-    },
+    BareRegex(DualRegex),
     /// Canonical UTF-8 executable path (covers bare and path-bearing calls).
     PathExact(PathBuf),
     /// Full-match regex against canonical UTF-8 executable path.
-    PathRegex {
-        /// Original pattern string.
-        pattern: String,
-        /// Anchored full-match regex.
-        compiled: Regex,
-    },
+    PathRegex(DualRegex),
 }
 
 /// Policy governing runtime `args` on an allow grant.
@@ -178,7 +167,7 @@ pub struct DenyRule {
     /// Optional canonical `cwd` roots (empty means unconditional).
     pub cd_constraints: Vec<PathBuf>,
     /// Optional runtime `env` key regex (`None` means unconditional).
-    pub envvar_regex: Option<Regex>,
+    pub envvar_regex: Option<DualRegex>,
 }
 
 /// Runtime spawn inputs evaluated against [`ConfinementPolicy`].
@@ -201,15 +190,15 @@ pub struct SpawnAuthorizationRequest<'a> {
 /// Resolved, policy-authorized launch inputs ready for direct execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedSpawn {
-    /// Canonical UTF-8 path to the executable file to pass to `execve`.
+    /// Canonical UTF-8 path to the executable file for direct launch.
     pub executable: PathBuf,
     /// Original requested command string for `argv[0]` / metadata.
     pub requested_command: String,
     /// Validated runtime arguments.
     pub args: Vec<String>,
-    /// Single canonical effective working directory for `chdir`.
+    /// Single canonical effective working directory for child launch.
     pub cwd: PathBuf,
-    /// Complete child environment ready for `execve`.
+    /// Complete child environment ready for direct launch.
     pub env: BTreeMap<String, String>,
 }
 
@@ -262,7 +251,7 @@ impl ConfinementPolicy {
             &inherits,
             &assigns,
         )?;
-        let baseline_path = baseline_env.get("PATH").map(String::as_str);
+        let baseline_path = get_env_value(&baseline_env, "PATH");
 
         let mut allow_grants = Vec::new();
         if let Some(cli_grant) = compile_cli_grant(cli, &startup_cwd)? {
@@ -356,21 +345,26 @@ impl ConfinementPolicy {
         };
 
         let is_path_bearing = has_path_separator(request.command);
-        let executable = if is_path_bearing {
-            resolve_path_bearing_executable(request.command, &effective_cwd)
-                .map_err(ConfinementError::Denied)?
+        let (executable, bare_prefix_verified_ci) = if is_path_bearing {
+            let exec = resolve_path_bearing_executable(
+                request.command,
+                &effective_cwd,
+            )
+            .map_err(ConfinementError::Denied)?;
+            (exec, false)
         } else {
-            let baseline_path =
-                self.baseline_env.get("PATH").map(String::as_str);
-            resolve_bare_in_baseline_path(request.command, baseline_path)
-                .map_err(ConfinementError::Denied)?
-                .ok_or_else(|| {
-                    ConfinementError::Denied(format!(
-                        "bare command '{}' not found in absolute entries of \
-                         trusted baseline PATH",
-                        request.command
-                    ))
-                })?
+            let baseline_path = get_env_value(&self.baseline_env, "PATH");
+            let resolved =
+                resolve_bare_in_baseline_path(request.command, baseline_path)
+                    .map_err(ConfinementError::Denied)?
+                    .ok_or_else(|| {
+                        ConfinementError::Denied(format!(
+                            "bare command '{}' not found in absolute entries \
+                             of trusted baseline PATH",
+                            request.command
+                        ))
+                    })?;
+            (resolved.executable, resolved.search_prefix_verified_ci)
         };
         let canonical_exec_str = executable.to_str().ok_or_else(|| {
             ConfinementError::Denied(
@@ -410,6 +404,7 @@ impl ConfinementPolicy {
                 is_path_bearing,
                 &executable,
                 canonical_exec_str,
+                bare_prefix_verified_ci,
                 args,
                 request.cwd.is_some(),
                 &effective_cwd,
@@ -438,10 +433,10 @@ impl ConfinementPolicy {
             for (key, value_opt) in overrides {
                 match value_opt {
                     Some(value) => {
-                        env.insert(key.clone(), value.clone());
+                        upsert_env_var(&mut env, key.clone(), value.clone());
                     },
                     None => {
-                        env.remove(key);
+                        remove_env_var(&mut env, key);
                     },
                 }
             }
@@ -490,6 +485,50 @@ fn validate_runtime_env_syntax(
     Ok(())
 }
 
+fn deny_path_eq(candidate: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_deny_path_eq(candidate, target)
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == target
+    }
+}
+
+fn deny_path_at_or_below(effective_cwd: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_deny_path_at_or_below(effective_cwd, root)
+    }
+    #[cfg(not(windows))]
+    {
+        effective_cwd.starts_with(root)
+    }
+}
+
+fn allow_path_eq(candidate: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_allow_path_eq(candidate, target)
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == target
+    }
+}
+
+fn allow_path_at_or_below(effective_cwd: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_allow_path_at_or_below(effective_cwd, root)
+    }
+    #[cfg(not(windows))]
+    {
+        effective_cwd.starts_with(root)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deny_rule_matches(
     rule: &DenyRule,
@@ -507,18 +546,33 @@ fn deny_rule_matches(
             literal,
             startup_path_target,
         } => {
-            (!is_path_bearing && requested_command == literal)
-                || canonical_basename == Some(literal.as_str())
-                || startup_path_target.as_deref() == Some(canonical_exec)
+            #[cfg(windows)]
+            {
+                (!is_path_bearing
+                    && windows_bare_deny_eq(requested_command, literal))
+                    || canonical_basename
+                        .is_some_and(|b| windows_bare_deny_eq(b, literal))
+                    || startup_path_target
+                        .as_deref()
+                        .is_some_and(|t| deny_path_eq(canonical_exec, t))
+            }
+            #[cfg(not(windows))]
+            {
+                (!is_path_bearing && requested_command == literal)
+                    || canonical_basename == Some(literal.as_str())
+                    || startup_path_target.as_deref() == Some(canonical_exec)
+            }
         },
-        DenyCommandMatcher::BareRegex { compiled, .. } => {
-            (!is_path_bearing && compiled.is_match(requested_command))
+        DenyCommandMatcher::BareRegex(dual) => {
+            (!is_path_bearing && dual.matches_platform(requested_command))
                 || canonical_basename
-                    .is_some_and(|name| compiled.is_match(name))
+                    .is_some_and(|name| dual.matches_platform(name))
         },
-        DenyCommandMatcher::PathExact(target) => canonical_exec == target,
-        DenyCommandMatcher::PathRegex { compiled, .. } => {
-            compiled.is_match(canonical_exec_str)
+        DenyCommandMatcher::PathExact(target) => {
+            deny_path_eq(canonical_exec, target)
+        },
+        DenyCommandMatcher::PathRegex(dual) => {
+            dual.matches_platform(canonical_exec_str)
         },
     };
     if !command_matches {
@@ -541,15 +595,15 @@ fn deny_rule_matches(
         && !rule
             .cd_constraints
             .iter()
-            .any(|root| effective_cwd.starts_with(root))
+            .any(|root| deny_path_at_or_below(effective_cwd, root))
     {
         return false;
     }
-    if let Some(regex) = &rule.envvar_regex {
+    if let Some(dual) = &rule.envvar_regex {
         let Some(map) = runtime_env else {
             return false;
         };
-        if !map.keys().any(|key| regex.is_match(key)) {
+        if !map.keys().any(|key| dual.matches_platform(key)) {
             return false;
         }
     }
@@ -563,6 +617,7 @@ fn allow_grant_authorizes(
     is_path_bearing: bool,
     canonical_exec: &Path,
     canonical_exec_str: &str,
+    bare_prefix_verified_ci: bool,
     args: &[String],
     cwd_explicitly_supplied: bool,
     effective_cwd: &Path,
@@ -571,16 +626,62 @@ fn allow_grant_authorizes(
     let command_ok = match &grant.command {
         AllowCommandMatcher::Any => true,
         AllowCommandMatcher::BareExact(literal) => {
-            !is_path_bearing && requested_command == literal
+            if is_path_bearing {
+                false
+            } else if requested_command == literal {
+                true
+            } else {
+                #[cfg(windows)]
+                {
+                    bare_prefix_verified_ci
+                        && compare_ordinal_ignore_case(
+                            requested_command,
+                            literal,
+                        )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = bare_prefix_verified_ci;
+                    false
+                }
+            }
         },
-        AllowCommandMatcher::BareRegex { compiled, .. } => {
-            !is_path_bearing && compiled.is_match(requested_command)
+        AllowCommandMatcher::BareRegex(allow_re) => {
+            if is_path_bearing {
+                false
+            } else {
+                #[cfg(windows)]
+                {
+                    allow_re.matches_windows(
+                        requested_command,
+                        bare_prefix_verified_ci,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = bare_prefix_verified_ci;
+                    allow_re.matches_exact(requested_command)
+                }
+            }
         },
         AllowCommandMatcher::PathExact(target) => {
-            is_path_bearing && canonical_exec == target
+            is_path_bearing && allow_path_eq(canonical_exec, target)
         },
-        AllowCommandMatcher::PathRegex { compiled, .. } => {
-            is_path_bearing && compiled.is_match(canonical_exec_str)
+        AllowCommandMatcher::PathRegex(allow_re) => {
+            if !is_path_bearing {
+                false
+            } else {
+                #[cfg(windows)]
+                {
+                    let ancestry_ci =
+                        is_ancestry_verified_case_insensitive(canonical_exec);
+                    allow_re.matches_windows(canonical_exec_str, ancestry_ci)
+                }
+                #[cfg(not(windows))]
+                {
+                    allow_re.matches_exact(canonical_exec_str)
+                }
+            }
         },
     };
     if !command_ok {
@@ -620,7 +721,10 @@ fn allow_grant_authorizes(
         },
         DirectoryPolicy::Unconstrained => {},
         DirectoryPolicy::Constrained(roots) => {
-            if !roots.iter().any(|root| effective_cwd.starts_with(root)) {
+            if !roots
+                .iter()
+                .any(|root| allow_path_at_or_below(effective_cwd, root))
+            {
                 return Err(format!(
                     "{}: effective cwd '{}' is outside cd-constraints",
                     grant.label,

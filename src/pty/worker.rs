@@ -2,7 +2,6 @@
 //! thread sharing a zero-poll cancellable mailbox.
 
 use std::collections::VecDeque;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,8 +19,8 @@ use crate::vt::{
 };
 
 use super::PtyError;
-use super::platform::unix::{
-    CancelPipe, PollRead, read_pollable, write_pollable,
+use super::platform::{
+    PlatformCancel, PlatformPtyReader, PlatformPtyWriter, PollRead,
 };
 
 /// Bounded PTY output chunk queue depth before reader backpressure applies.
@@ -361,24 +360,31 @@ impl TimedThread {
     }
 }
 
-/// Spawns the cancellable PTY reader thread owning `reader_fd` exclusively.
+/// Spawns the cancellable PTY reader thread owning `reader` exclusively.
 ///
 /// # Errors
 ///
 /// Returns an `io::Error` if OS thread creation fails.
 pub fn spawn_pty_reader_thread(
     session_label: &str,
-    reader_fd: OwnedFd,
-    cancel: Arc<CancelPipe>,
+    mut reader: PlatformPtyReader,
+    cancel: Arc<PlatformCancel>,
     mailbox: Arc<WorkerMailbox>,
 ) -> std::io::Result<TimedThread> {
     TimedThread::spawn(format!("intuitor-rd-{session_label}"), move || {
         let mut buf = [0u8; 8192];
+        let mut discarding = false;
         loop {
-            match read_pollable(&reader_fd, &cancel, &mut buf) {
+            match reader.read_cancellable(&cancel, &mut buf) {
                 PollRead::Data(n) => {
-                    if !mailbox.send_pty_chunk(buf[..n].to_vec()) {
-                        break;
+                    if !discarding
+                        && !mailbox.send_pty_chunk(buf[..n].to_vec())
+                    {
+                        if reader.should_drain_on_mailbox_cancel() {
+                            discarding = true;
+                        } else {
+                            break;
+                        }
                     }
                 },
                 PollRead::Eof | PollRead::Error(_) => {
@@ -390,7 +396,6 @@ pub fn spawn_pty_reader_thread(
                 },
             }
         }
-        // `reader_fd` drops and closes before thread exit.
     })
 }
 
@@ -408,10 +413,11 @@ pub struct VtWorkerConfig {
     pub scheme: ColorScheme,
     /// Per-session runtime capability toggles.
     pub capabilities: VtCapabilities,
-    /// Owned pollable writer fd shared with `on_pty_write` and caller writes.
-    pub writer_fd: Arc<OwnedFd>,
-    /// Shared session cancel pipe unblocking stalled writes on teardown.
-    pub cancel: Arc<CancelPipe>,
+    /// Owned pollable writer handle shared with `on_pty_write` and caller
+    /// writes.
+    pub writer: Arc<PlatformPtyWriter>,
+    /// Shared session cancel signal unblocking stalled writes on teardown.
+    pub cancel: Arc<PlatformCancel>,
     /// Shared reader/command mailbox.
     pub mailbox: Arc<WorkerMailbox>,
     /// Broadcast channel for monotonic VT activity mutations.
@@ -432,7 +438,7 @@ pub fn spawn_vt_worker_thread(
         std::sync::mpsc::sync_channel::<Result<(), VtError>>(1);
     let name = format!("intuitor-vt-{}", config.session_label);
     let thread = TimedThread::spawn(name, move || {
-        let writer_cb = Arc::clone(&config.writer_fd);
+        let writer_cb = Arc::clone(&config.writer);
         let cancel_cb = Arc::clone(&config.cancel);
         let engine = match VtEngine::new(
             config.cols,
@@ -441,8 +447,7 @@ pub fn spawn_vt_worker_thread(
             config.scheme,
             config.capabilities,
             move |data| {
-                let _ = write_pollable(
-                    &writer_cb,
+                let _ = writer_cb.write_cancellable(
                     &cancel_cb,
                     data,
                     PTY_REPLY_WRITE_TIMEOUT,
@@ -460,7 +465,7 @@ pub fn spawn_vt_worker_thread(
         };
         run_vt_worker_loop(
             engine,
-            config.writer_fd,
+            config.writer,
             config.cancel,
             config.mailbox,
             config.activity_tx,
@@ -479,8 +484,8 @@ pub fn spawn_vt_worker_thread(
 
 fn run_vt_worker_loop(
     mut engine: VtEngine,
-    writer_fd: Arc<OwnedFd>,
-    cancel: Arc<CancelPipe>,
+    writer: Arc<PlatformPtyWriter>,
+    cancel: Arc<PlatformCancel>,
     mailbox: Arc<WorkerMailbox>,
     activity_tx: watch::Sender<VtActivityState>,
 ) {
@@ -589,7 +594,7 @@ fn run_vt_worker_loop(
             },
             WorkerCommand::SendText { text, paste, reply } => {
                 let encoded = engine.encode_text(&text, paste);
-                let res = write_to_pty(&writer_fd, &cancel, &encoded);
+                let res = write_to_pty(&writer, &cancel, &encoded);
                 let _ = reply.send(res);
             },
             WorkerCommand::SendKeys { keys, reply } => {
@@ -598,7 +603,7 @@ fn run_vt_worker_loop(
                 for key in keys {
                     match engine.encode_key(key) {
                         Ok(bytes) => {
-                            match write_to_pty(&writer_fd, &cancel, &bytes) {
+                            match write_to_pty(&writer, &cancel, &bytes) {
                                 Ok(n) => total += n,
                                 Err(e) => {
                                     err = Some(e);
@@ -618,12 +623,12 @@ fn run_vt_worker_loop(
                 });
             },
             WorkerCommand::SendRawBytes { bytes, reply } => {
-                let _ = reply.send(write_to_pty(&writer_fd, &cancel, &bytes));
+                let _ = reply.send(write_to_pty(&writer, &cancel, &bytes));
             },
             WorkerCommand::SendFocus { direction, reply } => {
                 let res = match engine.encode_focus(direction) {
                     Ok(bytes) if bytes.is_empty() => Ok(0),
-                    Ok(bytes) => write_to_pty(&writer_fd, &cancel, &bytes),
+                    Ok(bytes) => write_to_pty(&writer, &cancel, &bytes),
                     Err(e) => Err(PtyError::Vt(e)),
                 };
                 let _ = reply.send(res);
@@ -640,7 +645,7 @@ fn run_vt_worker_loop(
                     .encode_mouse(action, button, &modifiers, col, row)
                 {
                     Ok(bytes) if bytes.is_empty() => Ok(0),
-                    Ok(bytes) => write_to_pty(&writer_fd, &cancel, &bytes),
+                    Ok(bytes) => write_to_pty(&writer, &cancel, &bytes),
                     Err(e) => Err(PtyError::Vt(e)),
                 };
                 let _ = reply.send(res);
@@ -704,13 +709,14 @@ fn handle_snapshot(
 }
 
 fn write_to_pty(
-    writer_fd: &OwnedFd,
-    cancel: &CancelPipe,
+    writer: &PlatformPtyWriter,
+    cancel: &PlatformCancel,
     bytes: &[u8],
 ) -> Result<usize, PtyError> {
     if bytes.is_empty() {
         return Ok(0);
     }
-    write_pollable(writer_fd, cancel, bytes, PTY_CALLER_WRITE_TIMEOUT)
+    writer
+        .write_cancellable(cancel, bytes, PTY_CALLER_WRITE_TIMEOUT)
         .map_err(|e| PtyError::Io(format!("PTY write failed: {e}")))
 }

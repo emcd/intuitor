@@ -1,6 +1,13 @@
 //! Private tool-owned managed disk artifact cache (`<cache_dir>/captures/`).
 
-use std::fs::{self, OpenOptions};
+#[cfg(windows)]
+#[path = "cache_win.rs"]
+pub mod windows_acl;
+
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -169,7 +176,11 @@ fn create_private_dir(dir: &Path) -> Result<(), CaptureError> {
                 ))
             })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_acl::create_private_dir_windows(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir(dir).map_err(|source| {
             CaptureError::CacheFailed(format!(
@@ -217,6 +228,10 @@ fn verify_dir_metadata(
             )));
         }
     }
+    #[cfg(windows)]
+    {
+        windows_acl::verify_dir_windows(dir)?;
+    }
     Ok(())
 }
 
@@ -224,28 +239,36 @@ fn write_exclusive_temp(
     path: &Path,
     bytes: &[u8],
 ) -> Result<(), CaptureError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        windows_acl::write_exclusive_temp_windows(path, bytes)
     }
-    let mut file = opts.open(path).map_err(|source| {
-        CaptureError::CacheFailed(format!(
-            "failed to create exclusive temp file '{}': {source}",
-            path.display()
-        ))
-    })?;
-    if let Err(source) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(CaptureError::CacheFailed(format!(
-            "failed to write temp capture '{}': {source}",
-            path.display()
-        )));
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(path).map_err(|source| {
+            CaptureError::CacheFailed(format!(
+                "failed to create exclusive temp file '{}': {source}",
+                path.display()
+            ))
+        })?;
+        if let Err(source) = file.write_all(bytes).and_then(|()| file.flush())
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(CaptureError::CacheFailed(format!(
+                "failed to write temp capture '{}': {source}",
+                path.display()
+            )));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn publish_no_clobber(
@@ -299,9 +322,17 @@ fn evict_excess_managed(
             },
         };
         // `symlink_metadata().file_type().is_file()` is false for symlinks and
-        // directories.
+        // directories; additionally reject Windows reparse points explicitly.
         if !meta.file_type().is_file() {
             continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;

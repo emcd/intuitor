@@ -197,18 +197,8 @@ pub fn resize_pty(master_fd: &OwnedFd, size: PtySize) -> io::Result<()> {
     Ok(())
 }
 
-/// Outcome of a cancellable `poll(2)` read on an owned PTY fd.
-#[derive(Debug)]
-pub enum PollRead {
-    /// Read `n` bytes into buffer.
-    Data(usize),
-    /// PTY EOF or Linux slave-close `EIO`.
-    Eof,
-    /// Cancel pipe was triggered.
-    Cancelled,
-    /// Unexpected OS I/O error.
-    Error(io::Error),
-}
+/// Re-exported platform-neutral pollable read outcome.
+pub use super::PollRead;
 
 /// Waits for readability on `fd` OR cancellation on `cancel`, reading into
 /// `buf` without blocking past cancellation.
@@ -560,4 +550,81 @@ fn dup_cloexec_nonblock(fd: RawFd) -> io::Result<OwnedFd> {
     let owned = unsafe { OwnedFd::from_raw_fd(dup) };
     set_nonblock(owned.as_raw_fd())?;
     Ok(owned)
+}
+
+/// Converts a [`UnixSpawnOutcome`] into a platform-neutral [`super::SpawnOutcome`].
+#[must_use]
+pub fn from_unix_spawn_outcome(out: UnixSpawnOutcome) -> super::SpawnOutcome {
+    match out {
+        UnixSpawnOutcome::Live { pid } => super::SpawnOutcome::Live {
+            pid,
+            supervisor: None,
+        },
+        UnixSpawnOutcome::ExitedFast {
+            pid,
+            exit_status,
+            verified_group,
+        } => super::SpawnOutcome::ExitedFast {
+            pid,
+            exit_status,
+            verified_group,
+            supervisor: None,
+        },
+        UnixSpawnOutcome::ExecFailed { phase, errno } => {
+            super::SpawnOutcome::ExecFailed {
+                phase,
+                os_error: Some(errno),
+                pending_waits: Vec::new(),
+            }
+        },
+        UnixSpawnOutcome::OwnershipLostAtHandoff { reason } => {
+            super::SpawnOutcome::OwnershipLostAtHandoff {
+                reason,
+                os_error: Some(libc::ECHILD),
+            }
+        },
+        UnixSpawnOutcome::IndeterminateSignal {
+            pid,
+            signal,
+            verified_group,
+        } => super::SpawnOutcome::IndeterminateSignal {
+            pid,
+            signal,
+            verified_group,
+            supervisor: None,
+        },
+        UnixSpawnOutcome::IndeterminateCleanupRequired {
+            pid,
+            verified_group,
+            reason,
+        } => super::SpawnOutcome::IndeterminateCleanupRequired {
+            pid,
+            verified_group,
+            reason,
+            supervisor: None,
+        },
+    }
+}
+
+/// Runs the production direct Unix launch path from a platform-neutral
+/// [`super::LaunchSpec`].
+///
+/// # Errors
+///
+/// Returns an `io::Error` if pre-fork preparation fails.
+pub fn spawn_direct_unix_platform(
+    spec: super::LaunchSpec<'_>,
+    cancel: &super::PlatformCancel,
+) -> io::Result<super::SpawnOutcome> {
+    let unix_spec = UnixLaunchSpec {
+        executable: spec.executable,
+        requested_command: spec.requested_command,
+        args: spec.args,
+        cwd: spec.cwd,
+        env: spec.env,
+        slave_fd: spec.child_end.slave_fd,
+        master_fd_raw: spec.child_end.master_fd_raw,
+    };
+    let out = spawn_direct_unix(unix_spec, cancel.as_unix())?;
+    Ok(from_unix_spawn_outcome(out))
 }

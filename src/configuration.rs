@@ -5,6 +5,7 @@ pub mod cli;
 pub mod confinement;
 mod confinement_compile;
 pub mod confinement_env;
+pub mod confinement_win;
 pub mod file;
 pub mod logging;
 

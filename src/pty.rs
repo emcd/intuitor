@@ -24,10 +24,14 @@ pub use lifecycle::{
     run_handoff_failure_cleanup,
 };
 pub use manager::SessionManager;
+#[cfg(unix)]
+pub use platform::UnixPtyRuntime;
 pub use platform::{
-    CancellableQueue, ChildExitStatus, GroupClearance, GroupState,
-    ProcessSupervisor, PtyRuntime, PtySize, ReapProbe, SignalKind,
-    UnixPtyRuntime, WaitProbe,
+    CancellableQueue, ChildExitStatus, DefaultPtyRuntime, GroupClearance,
+    GroupState, LaunchDelivery, LaunchSpec, PlatformCancel, PlatformPty,
+    PlatformPtyChildEnd, PlatformPtyControl, PlatformPtyReader,
+    PlatformPtyWriter, PollRead, ProcessSupervisor, PtyRuntime, PtySize,
+    ReapProbe, SignalKind, SpawnOutcome, WaitProbe,
 };
 pub use slots::{
     SessionSlotAccounting, SessionSlotPermit, SlotBucket, SlotCounts,

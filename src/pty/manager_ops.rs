@@ -10,11 +10,9 @@ use uuid::Uuid;
 use crate::capture::{CaptureAdmission, encode_image, rasterize_frame};
 
 use super::PtyError;
-use super::manager::{
-    LaunchDelivery, PendingLaunch, SessionEntry, SessionManager,
-};
+use super::manager::{PendingLaunch, SessionEntry, SessionManager};
 use super::manager_teardown::close_session_blocking;
-use super::platform::{ChildExitStatus, SignalKind};
+use super::platform::{ChildExitStatus, LaunchDelivery, SignalKind};
 use super::slots::SlotBucket;
 use super::types::{
     CaptureRequest, CapturedSnapshot, CloseOutcome, ImageDelivery,
@@ -412,6 +410,7 @@ impl SessionManager {
         ) = {
             let mut reg = self.registry.lock().expect("registry lock");
             reg.shutting_down = true;
+            self.shutting_down_flag.store(true, Ordering::Release);
             reg.shutdown_deadline = Some(deadline);
             let entries = reg.sessions.drain().map(|(_, e)| e).collect();
             let pending: Vec<Arc<PendingLaunch>> =

@@ -421,8 +421,10 @@ fn fork_setsid_sleeper() -> u32 {
 async fn spawn_cancellation_during_handoff_wakes_poll_and_cleans_child() {
     use intuitor::pty::PtyRuntime;
     use intuitor::pty::platform::unix::{
-        CancelPipe, UnixLaunchSpec, UnixProcessSupervisor, UnixSpawnOutcome,
-        classify_error_pipe_handoff,
+        UnixProcessSupervisor, classify_error_pipe_handoff,
+    };
+    use intuitor::pty::platform::{
+        LaunchSpec, PlatformCancel, SpawnOutcome, from_unix_spawn_outcome,
     };
     use std::os::fd::AsRawFd;
 
@@ -436,10 +438,10 @@ async fn spawn_cancellation_during_handoff_wakes_poll_and_cleans_child() {
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            drop(spec.slave_fd);
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            drop(spec.child_end);
             let child_pid = fork_setsid_sleeper();
             *self.observed_pid.lock().unwrap() = Some(child_pid);
             // Keep err_w open so classify_error_pipe_handoff blocks in poll(2)
@@ -450,12 +452,12 @@ async fn spawn_cancellation_during_handoff_wakes_poll_and_cleans_child() {
                 *lock.lock().unwrap() = true;
                 cvar.notify_all();
             }
-            Ok(classify_error_pipe_handoff(
+            Ok(from_unix_spawn_outcome(classify_error_pipe_handoff(
                 err_r.as_raw_fd(),
                 child_pid,
-                cancel,
+                cancel.as_unix(),
                 &UnixProcessSupervisor,
-            ))
+            )))
         }
     }
 
@@ -511,8 +513,10 @@ async fn handoff_truncated_and_malformed_complete_records_trigger_bounded_cleanu
  {
     use intuitor::pty::PtyRuntime;
     use intuitor::pty::platform::unix::{
-        CancelPipe, UnixLaunchSpec, UnixProcessSupervisor, UnixSpawnOutcome,
-        classify_error_pipe_handoff,
+        UnixProcessSupervisor, classify_error_pipe_handoff,
+    };
+    use intuitor::pty::platform::{
+        LaunchSpec, PlatformCancel, SpawnOutcome, from_unix_spawn_outcome,
     };
     use std::os::fd::AsRawFd;
 
@@ -526,10 +530,10 @@ async fn handoff_truncated_and_malformed_complete_records_trigger_bounded_cleanu
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            drop(spec.slave_fd);
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            drop(spec.child_end);
             let child_pid = fork_setsid_sleeper();
             *self.observed_pid.lock().unwrap() = Some(child_pid);
             let (err_r, err_w) = make_os_pipe();
@@ -541,12 +545,12 @@ async fn handoff_truncated_and_malformed_complete_records_trigger_bounded_cleanu
                 );
             }
             drop(err_w);
-            Ok(classify_error_pipe_handoff(
+            Ok(from_unix_spawn_outcome(classify_error_pipe_handoff(
                 err_r.as_raw_fd(),
                 child_pid,
-                cancel,
+                cancel.as_unix(),
                 &UnixProcessSupervisor,
-            ))
+            )))
         }
     }
 
@@ -617,8 +621,10 @@ async fn handoff_truncated_and_malformed_complete_records_trigger_bounded_cleanu
 #[tokio::test]
 async fn handoff_fast_normal_exit_retains_session_drains_output_and_reaps() {
     use intuitor::pty::platform::unix::{
-        CancelPipe, UnixLaunchSpec, UnixProcessSupervisor, UnixSpawnOutcome,
-        classify_error_pipe_handoff,
+        UnixProcessSupervisor, classify_error_pipe_handoff,
+    };
+    use intuitor::pty::platform::{
+        LaunchSpec, PlatformCancel, SpawnOutcome, from_unix_spawn_outcome,
     };
     use intuitor::pty::{CaptureRequest, ImageDelivery, PtyRuntime};
     use std::os::fd::AsRawFd;
@@ -630,11 +636,11 @@ async fn handoff_fast_normal_exit_retains_session_drains_output_and_reaps() {
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
             let (err_r, err_w) = make_os_pipe();
-            let slave_raw = spec.slave_fd.as_raw_fd();
+            let slave_raw = spec.child_end.as_unix_slave_raw_fd();
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
@@ -648,7 +654,7 @@ async fn handoff_fast_normal_exit_retains_session_drains_output_and_reaps() {
                     libc::_exit(7);
                 }
             }
-            drop(spec.slave_fd);
+            drop(spec.child_end);
             drop(err_w);
             let child_pid = pid as u32;
             // Wait until the real child is zombie before calling the classifier
@@ -660,12 +666,12 @@ async fn handoff_fast_normal_exit_retains_session_drains_output_and_reaps() {
             ) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Ok(classify_error_pipe_handoff(
+            Ok(from_unix_spawn_outcome(classify_error_pipe_handoff(
                 err_r.as_raw_fd(),
                 child_pid,
-                cancel,
+                cancel.as_unix(),
                 &sup,
-            ))
+            )))
         }
     }
 
@@ -717,12 +723,12 @@ async fn handoff_fast_normal_exit_retains_session_drains_output_and_reaps() {
 #[tokio::test]
 async fn post_spawn_reader_setup_failure_cleans_up_child_and_releases_slot() {
     use intuitor::pty::PtyRuntime;
-    use intuitor::pty::platform::unix::{
-        CancelPipe, UnixLaunchSpec, UnixProcessSupervisor, UnixSpawnOutcome,
-        spawn_direct_unix,
+    use intuitor::pty::platform::unix::UnixProcessSupervisor;
+    use intuitor::pty::platform::{
+        LaunchSpec, PlatformCancel, PlatformPtyReader, SpawnOutcome,
+        spawn_direct_unix_platform,
     };
     use intuitor::pty::worker::{TimedThread, WorkerMailbox};
-    use std::os::fd::OwnedFd;
 
     struct FailingReaderRuntime {
         observed_pid: Arc<Mutex<Option<u32>>>,
@@ -733,12 +739,12 @@ async fn post_spawn_reader_setup_failure_cleans_up_child_and_releases_slot() {
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            let outcome = spawn_direct_unix(spec, cancel)?;
-            if let UnixSpawnOutcome::Live { pid }
-            | UnixSpawnOutcome::ExitedFast { pid, .. } = outcome
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            let outcome = spawn_direct_unix_platform(spec, cancel)?;
+            if let SpawnOutcome::Live { pid, .. }
+            | SpawnOutcome::ExitedFast { pid, .. } = outcome
             {
                 *self.observed_pid.lock().unwrap() = Some(pid);
             }
@@ -747,8 +753,8 @@ async fn post_spawn_reader_setup_failure_cleans_up_child_and_releases_slot() {
         fn spawn_reader_thread(
             &self,
             _label: &str,
-            _reader_fd: OwnedFd,
-            _cancel: Arc<CancelPipe>,
+            _reader: PlatformPtyReader,
+            _cancel: Arc<PlatformCancel>,
             _mailbox: Arc<WorkerMailbox>,
         ) -> std::io::Result<TimedThread> {
             Err(std::io::Error::other("simulated reader spawn failure"))

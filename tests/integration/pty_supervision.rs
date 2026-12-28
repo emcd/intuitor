@@ -4,7 +4,6 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,8 +12,11 @@ use intuitor::configuration::{
     CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR, Cli, Configuration,
 };
 use intuitor::pty::platform::unix::{
-    CancelPipe, DarwinPidProbe, UnixLaunchSpec, UnixProcessSupervisor,
-    UnixSpawnOutcome, classify_darwin_pgrp_with, spawn_direct_unix,
+    DarwinPidProbe, UnixProcessSupervisor, classify_darwin_pgrp_with,
+};
+use intuitor::pty::platform::{
+    LaunchSpec, PlatformCancel, PlatformPtyReader, SpawnOutcome,
+    spawn_direct_unix_platform,
 };
 use intuitor::pty::worker::{
     TimedThread, VtWorkerConfig, WorkerMailbox, spawn_pty_reader_thread,
@@ -95,12 +97,12 @@ impl PtyRuntime for FailingStartDelayedCleanupRuntime {
 
     fn spawn_child(
         &self,
-        spec: UnixLaunchSpec<'_>,
-        cancel: &CancelPipe,
-    ) -> std::io::Result<UnixSpawnOutcome> {
-        let out = spawn_direct_unix(spec, cancel)?;
-        if let UnixSpawnOutcome::Live { pid }
-        | UnixSpawnOutcome::ExitedFast { pid, .. } = out
+        spec: LaunchSpec<'_>,
+        cancel: &PlatformCancel,
+    ) -> std::io::Result<SpawnOutcome> {
+        let out = spawn_direct_unix_platform(spec, cancel)?;
+        if let SpawnOutcome::Live { pid, .. }
+        | SpawnOutcome::ExitedFast { pid, .. } = out
         {
             *self.observed_pid.lock().unwrap() = Some(pid);
         }
@@ -110,13 +112,12 @@ impl PtyRuntime for FailingStartDelayedCleanupRuntime {
     fn spawn_reader_thread(
         &self,
         label: &str,
-        reader_fd: OwnedFd,
-        cancel: Arc<CancelPipe>,
+        reader: PlatformPtyReader,
+        cancel: Arc<PlatformCancel>,
         mailbox: Arc<WorkerMailbox>,
     ) -> std::io::Result<TimedThread> {
         let rel = Arc::clone(&self.release_reader);
-        let inner =
-            spawn_pty_reader_thread(label, reader_fd, cancel, mailbox)?;
+        let inner = spawn_pty_reader_thread(label, reader, cancel, mailbox)?;
         TimedThread::spawn(format!("test-delay-rd-{label}"), move || {
             let _ = inner.join_until(Instant::now() + Duration::from_secs(5));
             let (lock, cvar) = &*rel;
@@ -443,24 +444,25 @@ async fn handoff_cleanup_lifecycle_start_failure_preserves_unfinished_helper_sig
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            let out = spawn_direct_unix(spec, cancel)?;
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            let out = spawn_direct_unix_platform(spec, cancel)?;
             let pid = match out {
-                UnixSpawnOutcome::Live { pid }
-                | UnixSpawnOutcome::ExitedFast { pid, .. } => pid,
+                SpawnOutcome::Live { pid, .. }
+                | SpawnOutcome::ExitedFast { pid, .. } => pid,
                 other => return Ok(other),
             };
             *self.observed_pid.lock().unwrap() = Some(pid);
             // Force `cleanup_child_and_helpers` while VT helper is blocked and
             // `spawn_lifecycle_thread` fails, while the child reaps quickly.
-            Ok(UnixSpawnOutcome::IndeterminateCleanupRequired {
+            Ok(SpawnOutcome::IndeterminateCleanupRequired {
                 pid,
                 verified_group: true,
                 reason:
                     "simulated handoff cleanup with failing lifecycle start"
                         .to_string(),
+                supervisor: None,
             })
         }
         fn spawn_lifecycle_thread(

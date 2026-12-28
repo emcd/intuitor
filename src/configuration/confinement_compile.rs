@@ -12,7 +12,12 @@ use super::confinement::{
 };
 use super::confinement_env::{
     canonicalize_existing_directory, compile_full_match_regex,
-    has_path_separator, path_contains_nul, resolve_bare_in_baseline_path,
+    compile_full_match_regex_with_case, has_path_separator, path_contains_nul,
+    resolve_bare_in_baseline_path,
+};
+use super::confinement_win::{
+    AllowRegex, DualRegex, is_windows_device_or_reserved_path,
+    is_windows_drive_relative, normalize_canonical_path,
 };
 use super::file::{AllowCommandRule, DenyCommandRule};
 
@@ -56,18 +61,11 @@ pub(super) fn compile_cli_grant(
     let command = if cli.allow_command {
         AllowCommandMatcher::Any
     } else if let Some(pattern) = &cli.command_regex {
-        let compiled = compile_full_match_regex("--command-regex", pattern)?;
-        AllowCommandMatcher::BareRegex {
-            pattern: pattern.clone(),
-            compiled,
-        }
+        let compiled = AllowRegex::compile("--command-regex", pattern)?;
+        AllowCommandMatcher::BareRegex(compiled)
     } else if let Some(pattern) = &cli.command_path_regex {
-        let compiled =
-            compile_full_match_regex("--command-path-regex", pattern)?;
-        AllowCommandMatcher::PathRegex {
-            pattern: pattern.clone(),
-            compiled,
-        }
+        let compiled = AllowRegex::compile("--command-path-regex", pattern)?;
+        AllowCommandMatcher::PathRegex(compiled)
     } else {
         return Ok(None);
     };
@@ -109,17 +107,11 @@ pub(super) fn compile_allow_rule(
             canonicalize_startup_command_path(&label, raw_path, startup_cwd)?;
         AllowCommandMatcher::PathExact(canonical)
     } else if let Some(pattern) = &rule.command_regex {
-        let compiled = compile_full_match_regex(&label, pattern)?;
-        AllowCommandMatcher::BareRegex {
-            pattern: pattern.clone(),
-            compiled,
-        }
+        let compiled = AllowRegex::compile(&label, pattern)?;
+        AllowCommandMatcher::BareRegex(compiled)
     } else if let Some(pattern) = &rule.command_path_regex {
-        let compiled = compile_full_match_regex(&label, pattern)?;
-        AllowCommandMatcher::PathRegex {
-            pattern: pattern.clone(),
-            compiled,
-        }
+        let compiled = AllowRegex::compile(&label, pattern)?;
+        AllowCommandMatcher::PathRegex(compiled)
     } else {
         unreachable!("count == 1 verified above")
     };
@@ -175,7 +167,8 @@ pub(super) fn compile_deny_rule(
         validate_bare_literal(&label, bare)?;
         let startup_path_target =
             resolve_bare_in_baseline_path(bare, baseline_path)
-                .map_err(ConfigurationError::InvalidPolicy)?;
+                .map_err(ConfigurationError::InvalidPolicy)?
+                .map(|r| r.executable);
         DenyCommandMatcher::BareExact {
             literal: bare.clone(),
             startup_path_target,
@@ -185,17 +178,11 @@ pub(super) fn compile_deny_rule(
             canonicalize_startup_command_path(&label, raw_path, startup_cwd)?;
         DenyCommandMatcher::PathExact(canonical)
     } else if let Some(pattern) = &rule.command_regex {
-        let compiled = compile_full_match_regex(&label, pattern)?;
-        DenyCommandMatcher::BareRegex {
-            pattern: pattern.clone(),
-            compiled,
-        }
+        let compiled = DualRegex::compile(&label, pattern)?;
+        DenyCommandMatcher::BareRegex(compiled)
     } else if let Some(pattern) = &rule.command_path_regex {
-        let compiled = compile_full_match_regex(&label, pattern)?;
-        DenyCommandMatcher::PathRegex {
-            pattern: pattern.clone(),
-            compiled,
-        }
+        let compiled = DualRegex::compile(&label, pattern)?;
+        DenyCommandMatcher::PathRegex(compiled)
     } else {
         unreachable!("count == 1 verified above")
     };
@@ -228,7 +215,7 @@ pub(super) fn compile_deny_rule(
         );
     }
     let envvar_regex = match &rule.envvar_regex {
-        Some(pattern) => Some(compile_full_match_regex(&label, pattern)?),
+        Some(pattern) => Some(DualRegex::compile(&label, pattern)?),
         None => None,
     };
     Ok(DenyRule {
@@ -252,7 +239,12 @@ fn validate_bare_literal(
     if has_path_separator(literal) {
         return Err(ConfigurationError::InvalidPolicy(format!(
             "{label}: bare command '{literal}' must not contain path \
-             separators (use command-path instead)"
+             separators or drive prefixes (use command-path instead)"
+        )));
+    }
+    if cfg!(windows) && is_windows_device_or_reserved_path(literal) {
+        return Err(ConfigurationError::InvalidPolicy(format!(
+            "{label}: bare command '{literal}' is a reserved Win32 device name"
         )));
     }
     Ok(())
@@ -273,6 +265,20 @@ fn canonicalize_startup_command_path(
             "{label}: command-path must be valid UTF-8"
         ))
     })?;
+    if cfg!(windows) {
+        if is_windows_drive_relative(raw_str) {
+            return Err(ConfigurationError::InvalidPolicy(format!(
+                "{label}: drive-relative Windows command-path '{raw_str}' is \
+                 refused"
+            )));
+        }
+        if is_windows_device_or_reserved_path(raw_str) {
+            return Err(ConfigurationError::InvalidPolicy(format!(
+                "{label}: Win32 device or reserved command-path '{raw_str}' \
+                 is refused"
+            )));
+        }
+    }
     if !has_path_separator(raw_str) {
         return Err(ConfigurationError::InvalidPolicy(format!(
             "{label}: command-path '{raw_str}' must contain a path separator"
@@ -288,12 +294,9 @@ fn canonicalize_startup_command_path(
             "{label}: cannot canonicalize command-path '{raw_str}': {source}"
         ))
     })?;
-    if canonical.to_str().is_none() {
-        return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label}: canonical command-path is not valid UTF-8"
-        )));
-    }
-    Ok(canonical)
+    normalize_canonical_path(canonical).map_err(|reason| {
+        ConfigurationError::InvalidPolicy(format!("{label}: {reason}"))
+    })
 }
 
 fn compile_directory_policy(
@@ -360,7 +363,8 @@ fn compile_environment_policy(
         )));
     }
     if let Some(pattern) = envvar_regex {
-        let compiled = compile_full_match_regex(label, pattern)?;
+        let compiled =
+            compile_full_match_regex_with_case(label, pattern, cfg!(windows))?;
         return Ok(EnvironmentPolicy::Regex {
             pattern: pattern.to_string(),
             compiled,

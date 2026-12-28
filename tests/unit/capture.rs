@@ -4,10 +4,12 @@ use std::fs;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
+#[cfg(unix)]
+use intuitor::capture::CAPTURES_SUBDIR;
 use intuitor::capture::{
-    ArtifactCache, BUILTIN_SCHEME_NAMES, BaselineRing, CAPTURES_SUBDIR,
-    CaptureAdmission, CaptureError, ColorScheme, CropRect, CropSpec, FontSet,
-    ImageFormat, KittyImageData, KittyLayer, KittyPixelFormat, KittyPlacement,
+    ArtifactCache, BUILTIN_SCHEME_NAMES, BaselineRing, CaptureAdmission,
+    CaptureError, ColorScheme, CropRect, CropSpec, FontSet, ImageFormat,
+    KittyImageData, KittyLayer, KittyPixelFormat, KittyPlacement,
     OscColorOverrides, Rgb, TerminalCell, TerminalFrame, check_raster_budget,
     compute_fingerprint, encode_image, full_viewport_rect,
     is_managed_capture_filename, rasterize_frame,
@@ -485,6 +487,19 @@ fn cache_eviction_keeps_foreign_files_and_enforces_private_modes() {
         assert_eq!(
             fs::metadata(&a1.path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+    #[cfg(windows)]
+    {
+        intuitor::capture::cache::windows_acl::verify_windows_private_acl(
+            &captures_dir,
+        )
+        .expect("captures dir must carry TokenUser owner + protected DACL");
+        intuitor::capture::cache::windows_acl::verify_windows_private_acl(
+            &a1.path,
+        )
+        .expect(
+            "published capture must carry TokenUser owner + protected DACL",
         );
     }
 

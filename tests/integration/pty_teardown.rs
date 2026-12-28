@@ -4,7 +4,6 @@
 //! workers.
 
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,8 @@ use clap::Parser;
 use intuitor::configuration::{
     CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR, Cli, Configuration,
 };
-use intuitor::pty::platform::unix::{CancelPipe, UnixProcessSupervisor};
+use intuitor::pty::platform::unix::UnixProcessSupervisor;
+use intuitor::pty::platform::{PlatformCancel, PlatformPtyReader};
 use intuitor::pty::worker::{
     TimedThread, WorkerMailbox, spawn_pty_reader_thread,
 };
@@ -218,13 +218,13 @@ async fn helper_only_timeout_after_normal_reap_preserves_exit_and_retains_slot()
         fn spawn_reader_thread(
             &self,
             label: &str,
-            reader_fd: OwnedFd,
-            cancel: Arc<CancelPipe>,
+            reader: PlatformPtyReader,
+            cancel: Arc<PlatformCancel>,
             mailbox: Arc<WorkerMailbox>,
         ) -> std::io::Result<TimedThread> {
             let release = Arc::clone(&self.release_reader);
             let inner =
-                spawn_pty_reader_thread(label, reader_fd, cancel, mailbox)?;
+                spawn_pty_reader_thread(label, reader, cancel, mailbox)?;
             TimedThread::spawn(format!("test-delay-rd-{label}"), move || {
                 let _ =
                     inner.join_until(Instant::now() + Duration::from_secs(5));
@@ -416,13 +416,13 @@ async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finis
         fn spawn_reader_thread(
             &self,
             label: &str,
-            reader_fd: OwnedFd,
-            cancel: Arc<CancelPipe>,
+            reader: PlatformPtyReader,
+            cancel: Arc<PlatformCancel>,
             mailbox: Arc<WorkerMailbox>,
         ) -> std::io::Result<TimedThread> {
             let release = Arc::clone(&self.release_reader);
             let inner =
-                spawn_pty_reader_thread(label, reader_fd, cancel, mailbox)?;
+                spawn_pty_reader_thread(label, reader, cancel, mailbox)?;
             TimedThread::spawn(format!("test-comb-rd-{label}"), move || {
                 let _ =
                     inner.join_until(Instant::now() + Duration::from_secs(5));

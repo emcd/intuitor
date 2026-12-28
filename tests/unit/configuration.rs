@@ -13,14 +13,37 @@ use intuitor::configuration::{
 };
 use tempfile::TempDir;
 
-fn make_executable(path: &Path) {
-    fs::write(path, "#!/bin/sh\nexit 0\n").expect("write fake executable");
-    #[cfg(unix)]
+fn exe_path(dir: &Path, stem: &str) -> PathBuf {
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).expect("chmod 0755");
+        dir.join(format!("{stem}.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join(stem)
+    }
+}
+
+fn make_executable(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut pe = vec![0u8; 68];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        fs::write(path, &pe).expect("write fake PE executable");
+    }
+    #[cfg(not(windows))]
+    {
+        fs::write(path, "#!/bin/sh\nexit 0\n").expect("write fake executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).expect("stat").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).expect("chmod 0755");
+        }
     }
 }
 
@@ -111,7 +134,7 @@ fn cli_flag_overrides_env_and_toml_for_cache_directory() {
     fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
     fs::write(
         cfg_dir.join("intuitor.toml"),
-        format!("cache-directory = \"{}\"\n", toml_cache.display()),
+        format!("cache-directory = '{}'\n", toml_cache.display()),
     )
     .expect("write toml");
 
@@ -225,7 +248,7 @@ fn bare_and_deny_only_startup_succeed_and_deny_all_spawns() {
     let tmp = TempDir::new().expect("tempdir");
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&bin).expect("mkdir bin");
-    make_executable(&bin.join("sh"));
+    make_executable(&exe_path(&bin, "sh"));
     let toml_path = tmp.path().join("deny-only.toml");
     fs::write(&toml_path, "[[deny-commands]]\ncommand = \"rm\"\n")
         .expect("write toml");
@@ -260,7 +283,7 @@ fn partial_grants_cannot_combine_and_omitted_vs_empty_args_match() {
     let work_a = tmp.path().join("work-a");
     fs::create_dir_all(&bin).expect("mkdir bin");
     fs::create_dir_all(&work_a).expect("mkdir work-a");
-    make_executable(&bin.join("cargo"));
+    make_executable(&exe_path(&bin, "cargo"));
 
     let toml_path = tmp.path().join("policy.toml");
     fs::write(
@@ -268,7 +291,7 @@ fn partial_grants_cannot_combine_and_omitted_vs_empty_args_match() {
         format!(
             "[[allow-commands]]\n\
              command = \"cargo\"\n\
-             cd-constraints = [\"{}\"]\n\n\
+             cd-constraints = ['{}']\n\n\
              [[allow-commands]]\n\
              command = \"cargo\"\n\
              arguments-regex = \"^(run|test)$\"\n",
@@ -336,12 +359,15 @@ fn deny_per_token_override_and_path_alias_binding() {
     let opt = tmp.path().join("opt");
     fs::create_dir_all(&bin).expect("mkdir bin");
     fs::create_dir_all(&opt).expect("mkdir opt");
-    let editor = opt.join("editor");
+    let editor = exe_path(&opt, "editor");
     make_executable(&editor);
     #[cfg(unix)]
     std::os::unix::fs::symlink(&editor, bin.join("vim")).expect("symlink vim");
     #[cfg(not(unix))]
-    make_executable(&bin.join("vim"));
+    {
+        let vim_link = exe_path(&bin, "vim");
+        fs::hard_link(&editor, &vim_link).expect("hardlink vim");
+    }
 
     let toml_path = tmp.path().join("policy.toml");
     fs::write(
@@ -351,7 +377,7 @@ fn deny_per_token_override_and_path_alias_binding() {
              command = \"vim\"\n\
              allow-arguments = true\n\n\
              [[allow-commands]]\n\
-             command-path = \"{}\"\n\
+             command-path = '{}'\n\
              allow-arguments = true\n\n\
              [[deny-commands]]\n\
              command = \"vim\"\n\
@@ -432,7 +458,7 @@ fn omitted_cwd_under_cd_constraints_and_out_of_root_symlink_refused() {
     fs::create_dir_all(&bin).expect("mkdir bin");
     fs::create_dir_all(&outside).expect("mkdir outside");
     fs::create_dir_all(&inner).expect("mkdir inner");
-    make_executable(&bin.join("sh"));
+    make_executable(&exe_path(&bin, "sh"));
 
     #[cfg(unix)]
     let escape = {
@@ -504,8 +530,8 @@ fn explicit_command_regex_subject_and_absolute_only_baseline_path() {
     let untrusted = tmp.path().join("untrusted");
     fs::create_dir_all(&trusted_bin).expect("mkdir trusted");
     fs::create_dir_all(&untrusted).expect("mkdir untrusted");
-    let trusted_cargo = trusted_bin.join("cargo");
-    let evil_cargo = untrusted.join("cargo");
+    let trusted_cargo = exe_path(&trusted_bin, "cargo");
+    let evil_cargo = exe_path(&untrusted, "cargo");
     make_executable(&trusted_cargo);
     make_executable(&evil_cargo);
 
@@ -522,9 +548,10 @@ fn explicit_command_regex_subject_and_absolute_only_baseline_path() {
 
     // Put relative `.` BEFORE trusted_bin in baseline PATH; `.` MUST be ignored.
     let mut env = base_env(&trusted_bin, tmp.path(), tmp.path());
+    let path_sep = if cfg!(windows) { ";" } else { ":" };
     env.insert(
         "PATH".to_string(),
-        format!(".:relative-bin:{}", trusted_bin.display()),
+        format!(".{path_sep}relative-bin{path_sep}{}", trusted_bin.display()),
     );
     let opts =
         parse_options(&["intuitor", "--config", toml_path.to_str().unwrap()]);
@@ -545,7 +572,13 @@ fn explicit_command_regex_subject_and_absolute_only_baseline_path() {
             term: Some("xterm-custom"),
         })
         .expect("bare cargo authorized");
-    assert_eq!(auth.executable, fs::canonicalize(&trusted_cargo).unwrap());
+    assert_eq!(
+        auth.executable,
+        intuitor::configuration::confinement_win::normalize_canonical_path(
+            fs::canonicalize(&trusted_cargo).unwrap()
+        )
+        .unwrap()
+    );
     assert_eq!(
         auth.env.get("TERM").map(String::as_str),
         Some("xterm-custom")
@@ -572,7 +605,7 @@ fn clear_environment_and_envvar_regex_key_only_validation() {
     let tmp = TempDir::new().expect("tempdir");
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&bin).expect("mkdir bin");
-    make_executable(&bin.join("tool"));
+    make_executable(&exe_path(&bin, "tool"));
 
     let env = base_env(&bin, tmp.path(), tmp.path());
     let opts = parse_options(&[
@@ -702,7 +735,7 @@ fn relative_cd_constraint_resolves_against_startup_cd() {
     fs::create_dir_all(&bin).expect("mkdir bin");
     fs::create_dir_all(&repo).expect("mkdir repo");
     fs::create_dir_all(&shell_dir).expect("mkdir shell");
-    make_executable(&bin.join("sh"));
+    make_executable(&exe_path(&bin, "sh"));
 
     let env = base_env(&bin, tmp.path(), tmp.path());
     let opts = parse_options(&[
@@ -726,7 +759,13 @@ fn relative_cd_constraint_resolves_against_startup_cd() {
             term: None,
         })
         .expect("omitted cwd resolves to startup -C matching '.' constraint");
-    assert_eq!(auth.cwd, fs::canonicalize(&repo).unwrap());
+    assert_eq!(
+        auth.cwd,
+        intuitor::configuration::confinement_win::normalize_canonical_path(
+            fs::canonicalize(&repo).unwrap()
+        )
+        .unwrap()
+    );
     assert!(
         cfg.confinement
             .authorize(&SpawnAuthorizationRequest {

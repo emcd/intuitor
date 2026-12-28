@@ -3,7 +3,15 @@
 
 #[path = "unit/capture.rs"]
 mod capture;
+#[cfg(windows)]
+#[path = "unit/capture_win.rs"]
+mod capture_win;
 #[path = "unit/configuration.rs"]
 mod configuration;
+#[path = "unit/configuration_win.rs"]
+mod configuration_win;
+#[cfg(windows)]
+#[path = "unit/configuration_win_ntfs.rs"]
+mod configuration_win_ntfs;
 #[path = "unit/mcp.rs"]
 mod mcp;

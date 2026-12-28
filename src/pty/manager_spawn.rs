@@ -1,8 +1,7 @@
 //! Separately owned cancellable launch, atomic shutdown admission gating, and
 //! result-transfer orchestration for [`SessionManager::spawn_session`].
 
-use std::os::fd::AsRawFd;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,18 +16,18 @@ use crate::vt::VtCapabilities;
 use super::PtyError;
 use super::lifecycle::{ChildLifecycleState, LifecycleHandle};
 use super::manager::{
-    LaunchDelivery, PendingLaunch, SessionEntry, SessionManager,
-    SessionRegistry,
+    PendingLaunch, PendingLaunchGuard, SessionEntry, SessionManager,
+    SessionRegistry, SpawnDropGuard,
 };
 use super::manager_teardown::{
     DeferredCleanup, SessionClaim, abort_vt_and_reclaim,
     cleanup_child_and_helpers, cleanup_child_and_helpers_inline,
     teardown_unpublished_entry,
 };
-use super::platform::unix::{
-    CancelPipe, UnixLaunchSpec, UnixSpawnOutcome, open_owned_pty,
+use super::platform::{
+    ChildExitStatus, LaunchDelivery, LaunchSpec, PlatformCancel, PtyRuntime,
+    PtySize, SpawnOutcome,
 };
-use super::platform::{ChildExitStatus, PtyRuntime, PtySize};
 use super::slots::{SessionSlotPermit, SlotBucket};
 use super::types::{
     DEFAULT_COLS, DEFAULT_ROWS, SessionSummary, SpawnRequest,
@@ -39,51 +38,6 @@ use super::worker::{
     PTY_CHUNK_QUEUE_CAPACITY, VtActivityState, VtWorkerConfig, WorkerMailbox,
 };
 
-struct SpawnDropGuard {
-    cancel: Arc<CancelPipe>,
-    delivery: Arc<Mutex<LaunchDelivery>>,
-    disarmed: bool,
-}
-
-impl SpawnDropGuard {
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl Drop for SpawnDropGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        if let Ok(mut g) = self.delivery.lock()
-            && matches!(*g, LaunchDelivery::InProgress)
-        {
-            *g = LaunchDelivery::CancelledByCaller;
-            self.cancel.trigger();
-        }
-    }
-}
-
-struct PendingLaunchGuard {
-    session_id: Uuid,
-    registry: Arc<Mutex<SessionRegistry>>,
-    done: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl Drop for PendingLaunchGuard {
-    fn drop(&mut self) {
-        if let Ok(mut reg) = self.registry.lock() {
-            reg.pending_launches.remove(&self.session_id);
-        }
-        let (lock, cvar) = &*self.done;
-        if let Ok(mut finished) = lock.lock() {
-            *finished = true;
-            cvar.notify_all();
-        }
-    }
-}
-
 struct BlockingSpawnContext {
     session_id: Uuid,
     authorized: AuthorizedSpawn,
@@ -91,7 +45,7 @@ struct BlockingSpawnContext {
     rows: u16,
     capabilities: VtCapabilities,
     permit: SessionSlotPermit,
-    cancel: Arc<CancelPipe>,
+    cancel: Arc<PlatformCancel>,
     delivery: Arc<Mutex<LaunchDelivery>>,
     pending_done: Arc<(Mutex<bool>, Condvar)>,
     fonts: Arc<FontSet>,
@@ -99,12 +53,13 @@ struct BlockingSpawnContext {
     shutdown_timeout_ms: u64,
     runtime: Arc<dyn PtyRuntime>,
     registry: Arc<Mutex<SessionRegistry>>,
+    shutting_down_flag: Arc<AtomicBool>,
     rt_handle: tokio::runtime::Handle,
 }
 
 impl SessionManager {
     /// Validates confinement, checks shutdown admission atomically, reserves a
-    /// `--sessions-max` slot BEFORE allocating PTY fds/threads/fork,
+    /// `--sessions-max` slot BEFORE allocating PTY handles/threads/child,
     /// initializes the hardened VT worker BEFORE child launch, and spawns the
     /// child via a separately owned cancellable launch operation with bounded
     /// cleanup through result transfer.
@@ -143,19 +98,17 @@ impl SessionManager {
             })
             .map_err(PtyError::from)?;
 
-        let cancel = CancelPipe::new().map_err(|e| PtyError::SpawnFailed {
-            reason: format!("cancel pipe failed: {e}"),
-            phase: Some("pipe".to_string()),
-            errno: e.raw_os_error(),
-            signal: None,
-        })?;
+        let cancel =
+            PlatformCancel::new().map_err(|e| PtyError::SpawnFailed {
+                reason: format!("cancel handle failed: {e}"),
+                phase: Some("cancel".to_string()),
+                errno: e.raw_os_error(),
+                signal: None,
+            })?;
         let session_id = Uuid::new_v4();
         let delivery = Arc::new(Mutex::new(LaunchDelivery::InProgress));
         let pending_done = Arc::new((Mutex::new(false), Condvar::new()));
 
-        // Close admission atomically with shutdown_all and register the
-        // pending launch BEFORE reserving/spawning so shutdown_all cancels and
-        // accounts for every in-flight launch under the same shared deadline.
         let permit = {
             let mut reg = self.registry.lock().expect("registry lock");
             if reg.shutting_down {
@@ -199,6 +152,7 @@ impl SessionManager {
             shutdown_timeout_ms: self.shutdown_timeout_ms,
             runtime: Arc::clone(&self.runtime),
             registry: Arc::clone(&self.registry),
+            shutting_down_flag: Arc::clone(&self.shutting_down_flag),
             rt_handle: tokio::runtime::Handle::current(),
         };
 
@@ -267,6 +221,7 @@ fn run_blocking_spawn(
         shutdown_timeout_ms,
         runtime,
         registry,
+        shutting_down_flag,
         rt_handle,
     } = ctx;
 
@@ -291,13 +246,13 @@ fn run_blocking_spawn(
             .min(u32::from(u16::MAX)) as u16,
     };
 
-    let owned_pty = match open_owned_pty(pty_size) {
+    let owned_pty = match runtime.open_pty(pty_size) {
         Ok(pty) => pty,
         Err(e) => {
             return (
                 Err(PtyError::SpawnFailed {
-                    reason: format!("openpty failed: {e}"),
-                    phase: Some("openpty".to_string()),
+                    reason: format!("open PTY failed: {e}"),
+                    phase: Some("open_pty".to_string()),
                     errno: e.raw_os_error(),
                     signal: None,
                 }),
@@ -305,14 +260,16 @@ fn run_blocking_spawn(
             );
         },
     };
+    let pty_control = owned_pty.control;
+    let pty_writer = owned_pty.writer;
     let mailbox = WorkerMailbox::new(PTY_CHUNK_QUEUE_CAPACITY);
+    pty_control.attach_mailbox(Arc::clone(&mailbox));
     let (activity_tx, activity_rx) = watch::channel(VtActivityState {
         generation: 0,
         last_mutation: Instant::now(),
         output_eof: false,
     });
 
-    let writer_fd = Arc::new(owned_pty.writer_fd);
     let vt_thread = match runtime.spawn_vt_worker(VtWorkerConfig {
         session_label: short_label.clone(),
         cols,
@@ -320,40 +277,65 @@ fn run_blocking_spawn(
         cell_metrics: metrics,
         scheme,
         capabilities,
-        writer_fd,
+        writer: Arc::clone(&pty_writer),
         cancel: Arc::clone(&cancel),
         mailbox: Arc::clone(&mailbox),
         activity_tx,
     }) {
         Ok(t) => t,
-        Err(e) => return (Err(e), None),
+        Err(e) => {
+            drop(owned_pty.child_end);
+            pty_control.begin_closing();
+            let dl =
+                effective_cleanup_deadline(&registry, shutdown_timeout_ms);
+            let extra = pty_control.pending_waits();
+            let def = super::manager_teardown::reclaim_extra_waits(
+                permit, extra, dl,
+            );
+            return (Err(e), def);
+        },
     };
 
     if is_cancelled(&delivery, &registry) {
+        drop(owned_pty.child_end);
         let dl = effective_cleanup_deadline(&registry, shutdown_timeout_ms);
         let def = abort_vt_and_reclaim(
-            &cancel, &mailbox, None, &vt_thread, permit, dl,
+            &pty_control,
+            &pty_writer,
+            &cancel,
+            &mailbox,
+            None,
+            &vt_thread,
+            Vec::new(),
+            permit,
+            dl,
         );
         return (Err(cancelled_error()), def);
     }
 
-    // Start the PTY reader thread BEFORE forking the child so master reads are
-    // actively draining before a fast-exiting child closes the final slave fd
-    // (critical on macOS/Darwin where pts_close flushes unread output queues).
+    // Start the PTY reader thread BEFORE spawning the child so reads are
+    // actively draining before a fast-exiting child closes the slave/console.
     let reader_thread = match runtime.spawn_reader_thread(
         &short_label,
-        owned_pty.reader_fd,
+        owned_pty.reader,
         Arc::clone(&cancel),
         Arc::clone(&mailbox),
     ) {
         Ok(t) => t,
         Err(err) => {
-            drop(owned_pty.slave_fd);
-            drop(owned_pty.master_fd);
+            drop(owned_pty.child_end);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
-                &cancel, &mailbox, None, &vt_thread, permit, dl,
+                &pty_control,
+                &pty_writer,
+                &cancel,
+                &mailbox,
+                None,
+                &vt_thread,
+                Vec::new(),
+                permit,
+                dl,
             );
             return (
                 Err(PtyError::SpawnFailed {
@@ -368,75 +350,119 @@ fn run_blocking_spawn(
     };
 
     if is_cancelled(&delivery, &registry) {
-        drop(owned_pty.slave_fd);
-        drop(owned_pty.master_fd);
+        drop(owned_pty.child_end);
         let dl = effective_cleanup_deadline(&registry, shutdown_timeout_ms);
         let def = abort_vt_and_reclaim(
+            &pty_control,
+            &pty_writer,
             &cancel,
             &mailbox,
             Some(&reader_thread),
             &vt_thread,
+            Vec::new(),
             permit,
             dl,
         );
         return (Err(cancelled_error()), def);
     }
 
-    let master_raw = owned_pty.master_fd.as_raw_fd();
+    let cleanup_dl =
+        effective_cleanup_deadline(&registry, shutdown_timeout_ms);
     let spawn_res = runtime.spawn_child(
-        UnixLaunchSpec {
+        LaunchSpec {
             executable: &authorized.executable,
             requested_command: &authorized.requested_command,
             args: &authorized.args,
             cwd: &authorized.cwd,
             env: &authorized.env,
-            slave_fd: owned_pty.slave_fd,
-            master_fd_raw: master_raw,
+            child_end: owned_pty.child_end,
+            delivery: &delivery,
+            shutting_down: &shutting_down_flag,
+            cleanup_deadline: cleanup_dl,
         },
         &cancel,
     );
 
-    let supervisor = runtime.supervisor();
-    let (child_pid, initial_exit, verified_pgid) = match spawn_res {
-        Ok(UnixSpawnOutcome::Live { pid }) => (pid, None, Some(pid)),
-        Ok(UnixSpawnOutcome::ExitedFast {
+    let default_supervisor = runtime.supervisor();
+    let (child_pid, initial_exit, verified_pgid, supervisor) = match spawn_res
+    {
+        Ok(SpawnOutcome::Live { pid, supervisor }) => (
+            pid,
+            None,
+            Some(pid),
+            supervisor.unwrap_or(default_supervisor),
+        ),
+        Ok(SpawnOutcome::ExitedFast {
             pid,
             exit_status,
             verified_group,
-        }) => (pid, Some(exit_status), verified_group.then_some(pid)),
-        Ok(UnixSpawnOutcome::ExecFailed { phase, errno }) => {
-            drop(owned_pty.master_fd);
+            supervisor,
+        }) => (
+            pid,
+            Some(exit_status),
+            verified_group.then_some(pid),
+            supervisor.unwrap_or(default_supervisor),
+        ),
+        Ok(SpawnOutcome::ExecFailed {
+            phase,
+            os_error,
+            pending_waits,
+        }) => {
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
+                &pty_control,
+                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
+                pending_waits,
                 permit,
                 dl,
             );
             return (
                 Err(PtyError::SpawnFailed {
-                    reason: format!("{phase} failed with errno {errno}"),
+                    reason: match os_error {
+                        Some(code) => {
+                            format!("{phase} failed with error {code}")
+                        },
+                        None => format!("{phase} failed"),
+                    },
                     phase: Some(phase.to_string()),
-                    errno: Some(errno),
+                    errno: os_error,
                     signal: None,
                 }),
                 def,
             );
         },
-        Ok(UnixSpawnOutcome::OwnershipLostAtHandoff { reason }) => {
-            // Terminal numeric authority loss: NEVER issue any further
-            // waitid/waitpid/kill/killpg on this PID/PGID.
-            drop(owned_pty.master_fd);
+        Ok(SpawnOutcome::Cancelled { pending_waits }) => {
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
+                &pty_control,
+                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
+                pending_waits,
+                permit,
+                dl,
+            );
+            return (Err(cancelled_error()), def);
+        },
+        Ok(SpawnOutcome::OwnershipLostAtHandoff { reason, os_error }) => {
+            let dl =
+                effective_cleanup_deadline(&registry, shutdown_timeout_ms);
+            let def = abort_vt_and_reclaim(
+                &pty_control,
+                &pty_writer,
+                &cancel,
+                &mailbox,
+                Some(&reader_thread),
+                &vt_thread,
+                Vec::new(),
                 permit,
                 dl,
             );
@@ -444,17 +470,19 @@ fn run_blocking_spawn(
                 Err(PtyError::SpawnFailed {
                     reason,
                     phase: Some("handoff".to_string()),
-                    errno: Some(libc::ECHILD),
+                    errno: os_error,
                     signal: None,
                 }),
                 def,
             );
         },
-        Ok(UnixSpawnOutcome::IndeterminateSignal {
+        Ok(SpawnOutcome::IndeterminateSignal {
             pid,
             signal,
             verified_group,
+            supervisor,
         }) => {
+            let sup = supervisor.unwrap_or(default_supervisor);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = cleanup_child_and_helpers(
@@ -464,13 +492,13 @@ fn run_blocking_spawn(
                     code: None,
                     signal: Some(signal),
                 }),
-                None,
-                owned_pty.master_fd,
+                pty_control,
+                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
-                supervisor,
+                sup,
                 &*runtime,
                 dl,
                 permit,
@@ -485,24 +513,26 @@ fn run_blocking_spawn(
                 def,
             );
         },
-        Ok(UnixSpawnOutcome::IndeterminateCleanupRequired {
+        Ok(SpawnOutcome::IndeterminateCleanupRequired {
             pid,
             verified_group,
             reason,
+            supervisor,
         }) => {
+            let sup = supervisor.unwrap_or(default_supervisor);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = cleanup_child_and_helpers(
                 pid,
                 verified_group.then_some(pid),
                 None,
-                None,
-                owned_pty.master_fd,
+                pty_control,
+                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
-                supervisor,
+                sup,
                 &*runtime,
                 dl,
                 permit,
@@ -518,21 +548,23 @@ fn run_blocking_spawn(
             );
         },
         Err(io_err) => {
-            drop(owned_pty.master_fd);
             let dl =
                 effective_cleanup_deadline(&registry, shutdown_timeout_ms);
             let def = abort_vt_and_reclaim(
+                &pty_control,
+                &pty_writer,
                 &cancel,
                 &mailbox,
                 Some(&reader_thread),
                 &vt_thread,
+                Vec::new(),
                 permit,
                 dl,
             );
             return (
                 Err(PtyError::SpawnFailed {
-                    reason: format!("fork/launch failed: {io_err}"),
-                    phase: Some("fork".to_string()),
+                    reason: format!("launch failed: {io_err}"),
+                    phase: Some("spawn".to_string()),
                     errno: io_err.raw_os_error(),
                     signal: None,
                 }),
@@ -547,8 +579,8 @@ fn run_blocking_spawn(
             child_pid,
             verified_pgid,
             initial_exit,
-            None,
-            owned_pty.master_fd,
+            pty_control,
+            &pty_writer,
             &cancel,
             &mailbox,
             Some(&reader_thread),
@@ -602,7 +634,8 @@ fn run_blocking_spawn(
                 child_pid,
                 verified_pgid,
                 initial_exit,
-                owned_pty.master_fd,
+                pty_control,
+                &pty_writer,
                 &cancel,
                 &mailbox,
                 &reader_thread,
@@ -630,7 +663,9 @@ fn run_blocking_spawn(
         args: authorized.args.clone(),
         pid: child_pid,
         created_at: created_at.clone(),
-        master_fd: owned_pty.master_fd,
+        pty: pty_control,
+        writer: pty_writer,
+        supervisor,
         cancel,
         mailbox,
         activity_rx,
@@ -644,29 +679,7 @@ fn run_blocking_spawn(
 
     let init_deadline = Instant::now() + Duration::from_secs(2);
     if initial_exit.is_some() {
-        let flush_deadline =
-            init_deadline.min(Instant::now() + Duration::from_millis(200));
-        let mut flush_rx = entry.activity_rx.clone();
-        rt_handle.block_on(async {
-            while !flush_rx.borrow().output_eof {
-                if Instant::now() >= flush_deadline {
-                    break;
-                }
-                match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(flush_deadline),
-                    flush_rx.changed(),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {},
-                    _ => break,
-                }
-            }
-        });
-        let _ = rt_handle.block_on(drain_accepted_output_until(
-            &entry.mailbox,
-            init_deadline,
-        ));
+        flush_fast_exit_output(&rt_handle, &entry, init_deadline);
     }
     let meta = match rt_handle
         .block_on(query_worker_metadata_until(&entry.mailbox, init_deadline))
@@ -711,8 +724,6 @@ fn run_blocking_spawn(
         title: meta.title,
     };
 
-    // Atomic commit gate: publish ONLY if neither caller cancellation nor
-    // manager shutdown has begun.
     let mut reg_guard = registry.lock().expect("registry lock");
     let mut deliv_guard = delivery.lock().expect("delivery lock");
     if reg_guard.shutting_down
@@ -734,6 +745,31 @@ fn run_blocking_spawn(
 
     let claim = SessionClaim::new(session_id, registry, shutdown_timeout_ms);
     (Ok((summary, claim)), None)
+}
+
+fn flush_fast_exit_output(
+    rt_handle: &tokio::runtime::Handle,
+    entry: &SessionEntry,
+    init_deadline: Instant,
+) {
+    let flush_deadline =
+        init_deadline.min(Instant::now() + Duration::from_millis(200));
+    let mut flush_rx = entry.activity_rx.clone();
+    rt_handle.block_on(async {
+        while !flush_rx.borrow().output_eof && Instant::now() < flush_deadline
+        {
+            let Ok(Ok(())) = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(flush_deadline),
+                flush_rx.changed(),
+            )
+            .await
+            else {
+                break;
+            };
+        }
+    });
+    let _ = rt_handle
+        .block_on(drain_accepted_output_until(&entry.mailbox, init_deadline));
 }
 
 fn cancelled_error() -> PtyError {

@@ -18,7 +18,11 @@ use intuitor::configuration::{
 use intuitor::pty::platform::unix::{
     CancelPipe, FdCloseMode, UnixLaunchSpec, UnixProcessSupervisor,
     UnixSpawnOutcome, classify_error_pipe_handoff, classify_proc_dir,
-    open_owned_pty, spawn_direct_unix, spawn_direct_unix_with_mode,
+    open_owned_pty, spawn_direct_unix_with_mode,
+};
+use intuitor::pty::platform::{
+    LaunchSpec, PlatformCancel, SpawnOutcome, from_unix_spawn_outcome,
+    spawn_direct_unix_platform,
 };
 use intuitor::pty::{
     CaptureRequest, GroupState, ImageDelivery, ProcessSupervisor, PtyError,
@@ -385,18 +389,18 @@ async fn handoff_echild_ownership_loss_performs_zero_further_pid_or_pgid_ops()
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            drop(spec.slave_fd);
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            drop(spec.child_end);
             let (err_r, err_w) = make_non_cloexec_pipe();
             drop(err_w);
-            Ok(classify_error_pipe_handoff(
+            Ok(from_unix_spawn_outcome(classify_error_pipe_handoff(
                 err_r.as_raw_fd(),
                 999_999,
-                cancel,
+                cancel.as_unix(),
                 &*self.spy,
-            ))
+            )))
         }
     }
 
@@ -460,12 +464,12 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            let out = spawn_direct_unix(spec, cancel)?;
-            if let UnixSpawnOutcome::Live { pid }
-            | UnixSpawnOutcome::ExitedFast { pid, .. } = out
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            let out = spawn_direct_unix_platform(spec, cancel)?;
+            if let SpawnOutcome::Live { pid, .. }
+            | SpawnOutcome::ExitedFast { pid, .. } = out
             {
                 *self.observed_pid.lock().unwrap() = Some(pid);
             }
@@ -589,12 +593,12 @@ async fn injected_lifecycle_thread_start_failure_reaps_child_inline_without_pani
         }
         fn spawn_child(
             &self,
-            spec: UnixLaunchSpec<'_>,
-            cancel: &CancelPipe,
-        ) -> std::io::Result<UnixSpawnOutcome> {
-            let out = spawn_direct_unix(spec, cancel)?;
-            if let UnixSpawnOutcome::Live { pid }
-            | UnixSpawnOutcome::ExitedFast { pid, .. } = out
+            spec: LaunchSpec<'_>,
+            cancel: &PlatformCancel,
+        ) -> std::io::Result<SpawnOutcome> {
+            let out = spawn_direct_unix_platform(spec, cancel)?;
+            if let SpawnOutcome::Live { pid, .. }
+            | SpawnOutcome::ExitedFast { pid, .. } = out
             {
                 *self.observed_pid.lock().unwrap() = Some(pid);
             }

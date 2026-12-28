@@ -3,8 +3,7 @@
 //! pre-extraction capture admission, and single-deadline external teardown.
 
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -21,9 +20,10 @@ use crate::vt::{
 
 use super::PtyError;
 use super::lifecycle::{ChildLifecycleState, LifecycleHandle};
-use super::platform::unix::{CancelPipe, resize_pty};
 use super::platform::{
-    ChildExitStatus, ProcessSupervisor, PtyRuntime, PtySize, UnixPtyRuntime,
+    ChildExitStatus, DefaultPtyRuntime, LaunchDelivery, PlatformCancel,
+    PlatformPtyControl, PlatformPtyWriter, ProcessSupervisor, PtyRuntime,
+    PtySize,
 };
 use super::slots::{SessionSlotAccounting, SessionSlotPermit, SlotCounts};
 use super::types::{SessionSummary, validate_dimensions};
@@ -32,17 +32,55 @@ use super::worker::{
     TimedThread, VtActivityState, WorkerCommand, WorkerMailbox,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LaunchDelivery {
-    InProgress,
-    CancelledByCaller,
-    Delivered,
-}
-
 pub(super) struct PendingLaunch {
-    pub(super) cancel: Arc<CancelPipe>,
+    pub(super) cancel: Arc<PlatformCancel>,
     pub(super) delivery: Arc<Mutex<LaunchDelivery>>,
     pub(super) done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+pub(super) struct SpawnDropGuard {
+    pub(super) cancel: Arc<PlatformCancel>,
+    pub(super) delivery: Arc<Mutex<LaunchDelivery>>,
+    pub(super) disarmed: bool,
+}
+
+impl SpawnDropGuard {
+    pub(super) fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SpawnDropGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut g) = self.delivery.lock()
+            && matches!(*g, LaunchDelivery::InProgress)
+        {
+            *g = LaunchDelivery::CancelledByCaller;
+            self.cancel.trigger();
+        }
+    }
+}
+
+pub(super) struct PendingLaunchGuard {
+    pub(super) session_id: Uuid,
+    pub(super) registry: Arc<Mutex<SessionRegistry>>,
+    pub(super) done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for PendingLaunchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.registry.lock() {
+            reg.pending_launches.remove(&self.session_id);
+        }
+        let (lock, cvar) = &*self.done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -59,8 +97,10 @@ pub(super) struct SessionEntry {
     pub(super) args: Vec<String>,
     pub(super) pid: u32,
     pub(super) created_at: String,
-    pub(super) master_fd: OwnedFd,
-    pub(super) cancel: Arc<CancelPipe>,
+    pub(super) pty: PlatformPtyControl,
+    pub(super) writer: Arc<PlatformPtyWriter>,
+    pub(super) supervisor: Arc<dyn ProcessSupervisor>,
+    pub(super) cancel: Arc<PlatformCancel>,
     pub(super) mailbox: Arc<WorkerMailbox>,
     pub(super) activity_rx: watch::Receiver<VtActivityState>,
     pub(super) lifecycle_rx: watch::Receiver<ChildLifecycleState>,
@@ -87,6 +127,7 @@ pub struct SessionManager {
     pub(super) cache: Arc<ArtifactCache>,
     pub(super) runtime: Arc<dyn PtyRuntime>,
     pub(super) registry: Arc<Mutex<SessionRegistry>>,
+    pub(super) shutting_down_flag: Arc<AtomicBool>,
 }
 
 impl SessionManager {
@@ -97,7 +138,7 @@ impl SessionManager {
     /// Returns [`PtyError::Capture`] if the configured font or color scheme
     /// cannot be loaded.
     pub fn from_configuration(cfg: &Configuration) -> Result<Self, PtyError> {
-        Self::with_runtime(cfg, Arc::new(UnixPtyRuntime::default()))
+        Self::with_runtime(cfg, Arc::new(DefaultPtyRuntime::default()))
     }
 
     /// Constructs a [`SessionManager`] with an explicit [`ProcessSupervisor`]
@@ -113,7 +154,7 @@ impl SessionManager {
     ) -> Result<Self, PtyError> {
         Self::with_runtime(
             cfg,
-            Arc::new(UnixPtyRuntime::with_supervisor(supervisor)),
+            Arc::new(DefaultPtyRuntime::with_supervisor(supervisor)),
         )
     }
 
@@ -152,6 +193,7 @@ impl SessionManager {
             cache,
             runtime,
             registry: Arc::new(Mutex::new(SessionRegistry::default())),
+            shutting_down_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -386,8 +428,10 @@ impl SessionManager {
             pixel_height: (u32::from(rows) * metrics.cell_height)
                 .min(u32::from(u16::MAX)) as u16,
         };
-        resize_pty(&entry.master_fd, size)
-            .map_err(|e| PtyError::Io(format!("TIOCSWINSZ failed: {e}")))?;
+        entry
+            .pty
+            .resize(size)
+            .map_err(|e| PtyError::Io(format!("PTY resize failed: {e}")))?;
         let (tx, rx) = oneshot::channel();
         entry.mailbox.send_command(WorkerCommand::Resize {
             cols,
