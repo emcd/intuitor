@@ -70,6 +70,9 @@ pub struct WindowsFaultHooks {
     pub post_resume_hook: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     /// Simulate delayed `CancelIoEx` completion past the inline grace window.
     pub delay_cancel_io: AtomicBool,
+    /// Gate signaled strictly when an overlapped `WriteFile` returns
+    /// `ERROR_IO_PENDING` in `windows_io.rs`.
+    pub write_io_pending_entered: Option<Arc<(Mutex<bool>, Condvar)>>,
     /// Gate signaled when detached `CancelIoEx` reaper actually receives a
     /// delayed overlapped IRP.
     pub cancel_io_entered: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -157,6 +160,12 @@ impl WindowsFaultHooks {
 
     pub(super) fn should_delay_cancel_io(&self) -> bool {
         self.delay_cancel_io.load(Ordering::Acquire)
+    }
+
+    pub(super) fn signal_write_io_pending(&self) {
+        if let Some(entered) = &self.write_io_pending_entered {
+            signal_gate(entered);
+        }
     }
 
     pub(super) fn signal_cancel_io_entered(&self) {

@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -14,8 +16,8 @@ use intuitor::configuration::{
     CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR, Cli, Configuration,
 };
 use intuitor::pty::{
-    CaptureRequest, ImageDelivery, SessionManager, SignalKind, SpawnRequest,
-    WaitCondition,
+    CaptureRequest, ImageDelivery, PtyError, SessionManager, SignalKind,
+    SpawnRequest, WaitCondition,
 };
 use intuitor::vt::KittyIngressFilter;
 use tempfile::TempDir;
@@ -63,25 +65,32 @@ fn tiny_magenta_png_base64() -> String {
 async fn cancelled_image_capture_queued_behind_busy_vt_retains_permit_until_skipped()
  {
     let tmp = TempDir::new().expect("tempdir");
+    let marker = tmp.path().join("write_entered.marker");
     let mgr = Arc::new(
         SessionManager::from_configuration(&build_config(&tmp))
             .expect("manager"),
     );
 
-    let py = concat!(
-        "import os, sys, tty, time\n",
-        "tty.setraw(sys.stdin.fileno())\n",
-        "os.write(1, b'BUSY_VT_READY\\r\\n')\n",
-        "time.sleep(5)\n",
+    // Child enters raw mode, prints BUSY_VT_READY, reads exactly 1 byte of
+    // our 512 KiB write, writes a side-channel marker file proving the VT
+    // worker is actively inside `write_to_pty`, and stops reading stdin so
+    // the remaining ~512 KiB blocks in the kernel PTY buffer.
+    let py = format!(
+        concat!(
+            "import os, sys, tty, time\n",
+            "tty.setraw(sys.stdin.fileno())\n",
+            "os.write(1, b'BUSY_VT_READY\\r\\n')\n",
+            "b = os.read(0, 1)\n",
+            "assert b == b'B'\n",
+            "open({:?}, 'wb').close()\n",
+            "time.sleep(10)\n",
+        ),
+        marker.display().to_string()
     );
     let s = mgr
         .spawn_session(SpawnRequest {
             command: "python3".to_string(),
-            args: Some(vec![
-                "-u".to_string(),
-                "-c".to_string(),
-                py.to_string(),
-            ]),
+            args: Some(vec!["-u".to_string(), "-c".to_string(), py]),
             cwd: None,
             env: None,
             cols: None,
@@ -108,81 +117,85 @@ async fn cancelled_image_capture_queued_behind_busy_vt_retains_permit_until_skip
     );
 
     let initial_permits = mgr.capture_admission().available_permits();
-    // Hold the VT worker busy inside write_pollable (~2000 ms).
-    let m_flood = Arc::clone(&mgr);
     let sid = s.session_id;
-    let flood = tokio::spawn(async move {
-        let _ = m_flood.send_raw_bytes(sid, vec![b'A'; 65_536]).await;
+    let m_hold = Arc::clone(&mgr);
+    let hold_task = tokio::spawn(async move {
+        m_hold.send_raw_bytes(sid, vec![b'B'; 524_288]).await
     });
-    let arm_end = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < arm_end {
-        if !mgr
-            .wait_for(
-                sid,
-                WaitCondition::Text {
-                    needle: "BUSY_VT_READY".to_string(),
-                },
-                25,
-                None,
-            )
-            .await
-            .expect("probe")
-            .matched
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 
-    // Queue an image capture behind the busy VT worker, verify permit acquired,
-    // then abort the async caller while the Snapshot command is still queued.
-    let m_cap = Arc::clone(&mgr);
-    let cap_task = tokio::spawn(async move {
-        m_cap
-            .capture_session(
-                sid,
-                CaptureRequest {
-                    delivery: ImageDelivery::File,
-                    format: ImageFormat::Png,
-                    crop: None,
-                    since_frame_hash: None,
-                    skip_if_unchanged: false,
-                    include_scrollback: None,
-                    include_styles: false,
-                    quiesced: false,
-                },
-            )
-            .await
-    });
-    let acq_end = Instant::now() + Duration::from_secs(1);
-    while mgr.capture_admission().available_permits() == initial_permits
-        && Instant::now() < acq_end
-    {
+    // Wait causally for the child's side-channel marker proving the VT worker
+    // started streaming `send_raw_bytes` and is now blocked on the full PTY.
+    let marker_deadline = Instant::now() + Duration::from_secs(3);
+    while !marker.exists() && Instant::now() < marker_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(
+        marker.exists(),
+        "child never received first byte from VT worker write"
+    );
+    assert!(
+        !hold_task.is_finished(),
+        "512 KiB write against non-reading raw PTY must still occupy VT worker"
+    );
+
+    // Drive `capture_session` with one synchronous poll: `acquire_permit()`
+    // resolves immediately, `life.alive == true` skips drain, `send_command`
+    // enqueues `WorkerCommand::Snapshot` carrying the permit behind the
+    // blocked write, and awaiting the reply yields `Poll::Pending`.
+    let mut cap_fut = Box::pin(mgr.capture_session(
+        sid,
+        CaptureRequest {
+            delivery: ImageDelivery::File,
+            format: ImageFormat::Png,
+            crop: None,
+            since_frame_hash: None,
+            skip_if_unchanged: false,
+            include_scrollback: None,
+            include_styles: false,
+            quiesced: false,
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        matches!(cap_fut.as_mut().poll(&mut cx), Poll::Pending),
+        "Snapshot must enqueue and pend behind occupied VT worker"
+    );
     assert_eq!(
         mgr.capture_admission().available_permits(),
         initial_permits - 1
     );
 
-    cap_task.abort();
-    let _ = cap_task.await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    // Permit MUST remain held by the queued WorkerCommand::Snapshot while the
-    // VT worker stays busy.
+    // Drop the pending future synchronously (cancelling caller & closing
+    // `reply_rx`) while the worker remains blocked: permit MUST stay held
+    // inside the queued `WorkerCommand::Snapshot`.
+    drop(cap_fut);
     assert_eq!(
         mgr.capture_admission().available_permits(),
         initial_permits - 1,
         "permit must remain held while queued Snapshot has not been skipped"
     );
 
-    // Close session -> cancels write_pollable -> VT worker dequeues & skips
-    // dead Snapshot command and releases permit cleanly.
+    // Close session -> tears down `write_pollable` -> VT worker dequeues &
+    // skips the dead `Snapshot` command and releases the permit cleanly.
+    // Retaining `hold_res` catches write-timeout expiry (the 2s worker write
+    // deadline still leaves a scheduling window, and hangup/EIO alone does not
+    // prove close caused it).
     let close = mgr
         .close_session(sid, SignalKind::SigKill, Some(500))
         .await
         .expect("close");
-    let _ = flood.await;
+    let hold_res = hold_task.await.expect("hold task join");
+    assert!(
+        matches!(
+            &hold_res,
+            Err(PtyError::Io(msg))
+                if !msg.contains("timed out")
+                    && (msg.contains("cancelled")
+                        || msg.contains("closed during write")
+                        || msg.contains("Input/output error"))
+        ),
+        "occupying write must end by close teardown (not write timeout), got {hold_res:?}"
+    );
     assert!(close.reaped);
     assert_eq!(mgr.capture_admission().available_permits(), initial_permits);
     assert_eq!(mgr.slot_counts().total(), 0);

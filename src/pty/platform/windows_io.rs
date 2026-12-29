@@ -3,6 +3,9 @@
 //! events, continuous ConPTY close-drain reads, and exact-budget `CancelIoEx`
 //! handoff into the pre-reserved [`DetachedIoReaper`].
 
+#[path = "windows_pipe_sd.rs"]
+mod pipe_sd;
+
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -18,19 +21,10 @@ use windows_sys::Win32::Foundation::{
     GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx,
-    GetLengthSid, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, PSID, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
-};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-    PIPE_ACCESS_OUTBOUND, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
-    WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, OVERLAPPED,
@@ -39,11 +33,12 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
 };
-use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
+
+use pipe_sd::PipeSd;
 
 use super::super::super::worker::WorkerMailbox;
 use super::super::{LiveWorkGuard, LiveWorkTracker, PollRead};
@@ -127,133 +122,6 @@ impl CancelEvent {
     #[must_use]
     pub fn raw_handle(&self) -> HANDLE {
         self.event.raw()
-    }
-}
-
-struct PipeSd {
-    _sid_words: Vec<u32>,
-    _acl_words: Vec<u32>,
-    sd: Box<SECURITY_DESCRIPTOR>,
-}
-
-impl PipeSd {
-    fn current_user_private() -> io::Result<Self> {
-        let mut raw_token: HANDLE = ptr::null_mut();
-        if unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY,
-                &raw mut raw_token,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let _token = WinHandle::from_raw(raw_token)?;
-        let mut needed: u32 = 0;
-        unsafe {
-            GetTokenInformation(
-                raw_token,
-                TokenUser,
-                ptr::null_mut(),
-                0,
-                &raw mut needed,
-            );
-        }
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buf = vec![0u8; needed as usize];
-        if unsafe {
-            GetTokenInformation(
-                raw_token,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &raw mut needed,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let user_sid =
-            unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
-        let sid_len = unsafe { GetLengthSid(user_sid) } as usize;
-        if sid_len == 0 {
-            return Err(io::Error::other("TokenUser SID length was zero"));
-        }
-        let mut sid_words = vec![0u32; sid_len.div_ceil(4)];
-        unsafe {
-            ptr::copy_nonoverlapping(
-                user_sid.cast::<u8>(),
-                sid_words.as_mut_ptr().cast::<u8>(),
-                sid_len,
-            );
-        }
-        let psid = sid_words.as_ptr() as PSID;
-
-        let acl_bytes = std::mem::size_of::<ACL>()
-            + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
-            - std::mem::size_of::<u32>()
-            + sid_len;
-        let acl_len = acl_bytes.div_ceil(4) * 4;
-        let mut acl_words = vec![0u32; acl_len / 4];
-        let acl_ptr = acl_words.as_mut_ptr().cast::<ACL>();
-        if unsafe { InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe {
-            AddAccessAllowedAceEx(
-                acl_ptr,
-                ACL_REVISION,
-                0,
-                FILE_ALL_ACCESS,
-                psid,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut sd =
-            Box::new(unsafe { std::mem::zeroed::<SECURITY_DESCRIPTOR>() });
-        let sd_ptr = (&raw mut *sd).cast::<std::ffi::c_void>();
-        if unsafe {
-            InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION)
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { SetSecurityDescriptorOwner(sd_ptr, psid, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe {
-            SetSecurityDescriptorControl(
-                sd_ptr,
-                SE_DACL_PROTECTED,
-                SE_DACL_PROTECTED,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            _sid_words: sid_words,
-            _acl_words: acl_words,
-            sd,
-        })
-    }
-
-    fn security_attributes(&mut self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: (&raw mut *self.sd).cast(),
-            bInheritHandle: 0,
-        }
     }
 }
 
@@ -645,6 +513,9 @@ pub(super) fn write_overlapped_cancellable(
         if err != ERROR_IO_PENDING {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
+        if let Some(h) = hooks {
+            h.signal_write_io_pending();
+        }
 
         let rem_ms = deadline
             .saturating_duration_since(Instant::now())
@@ -707,4 +578,153 @@ pub(super) fn write_overlapped_cancellable(
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Condvar;
+
+    use super::*;
+
+    fn wait_gate(gate: &(Mutex<bool>, Condvar), label: &str) {
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut g = gate.0.lock().unwrap();
+        while !*g {
+            let rem = dl.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for gate: {label}");
+            let (next, _) = gate.1.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+    }
+
+    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let mut g = self.0.0.lock().unwrap();
+            *g = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    #[test]
+    fn overlapped_pipe_drain_and_pending_write_detach_invariants() {
+        // Part A: early cancel before `closing` keeps reader draining pre-close
+        // and during-close bytes until `close_finished` signals.
+        let (r_parent, r_child) =
+            create_overlapped_pipe_pair("test-rd", true).unwrap();
+        let cancel = CancelEvent::new().unwrap();
+        let close_fin = CancelEvent::new().unwrap();
+        let closing = AtomicBool::new(false);
+        let drained = AtomicUsize::new(0);
+        let mb = Mutex::new(Some(WorkerMailbox::new(4)));
+        let tracker = LiveWorkTracker::new();
+        let reaper = DetachedIoReaper::spawn(None).unwrap();
+        let ctx = ReadDrainContext {
+            closing: &closing,
+            close_finished: &close_fin,
+            drained_during_close: &drained,
+            mailbox: &mb,
+            hooks: None,
+            io_reaper: &reaper,
+            work_tracker: &tracker,
+        };
+        cancel.trigger();
+        let mut written_n: u32 = 0;
+        let pre = b"PRE_CLOSE_DATA";
+        assert_ne!(
+            unsafe {
+                WriteFile(
+                    r_child.raw(),
+                    pre.as_ptr(),
+                    pre.len() as u32,
+                    &raw mut written_n,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut buf = [0u8; 64];
+        assert!(matches!(
+            read_overlapped_cancellable(&r_parent, &cancel, &mut buf, &ctx),
+            PollRead::Data(n) if n == pre.len()
+        ));
+        assert_eq!(drained.load(Ordering::Acquire), 0);
+
+        closing.store(true, Ordering::Release);
+        let mid = b"DURING_CLOSE_DATA";
+        assert_ne!(
+            unsafe {
+                WriteFile(
+                    r_child.raw(),
+                    mid.as_ptr(),
+                    mid.len() as u32,
+                    &raw mut written_n,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert!(matches!(
+            read_overlapped_cancellable(&r_parent, &cancel, &mut buf, &ctx),
+            PollRead::Data(n) if n == mid.len()
+        ));
+        assert_eq!(drained.load(Ordering::Acquire), mid.len());
+
+        close_fin.trigger();
+        assert!(matches!(
+            read_overlapped_cancellable(&r_parent, &cancel, &mut buf, &ctx),
+            PollRead::Cancelled
+        ));
+        drop(r_child);
+
+        // Part B: controlled non-draining pipe proves write ERROR_IO_PENDING
+        // detaches into DetachedIoReaper and holds LiveWorkTracker until done.
+        let (w_parent, w_child) =
+            create_overlapped_pipe_pair("test-wr", false).unwrap();
+        let w_cancel = CancelEvent::new().unwrap();
+        let w_pending = Arc::new((Mutex::new(false), Condvar::new()));
+        let c_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let c_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let _c_guard = GateGuard(Arc::clone(&c_release));
+        let hooks = Arc::new(WindowsFaultHooks {
+            delay_cancel_io: AtomicBool::new(true),
+            write_io_pending_entered: Some(Arc::clone(&w_pending)),
+            cancel_io_entered: Some(Arc::clone(&c_entered)),
+            cancel_io_release: Some(Arc::clone(&c_release)),
+            ..Default::default()
+        });
+        let w_tracker = LiveWorkTracker::new();
+        let w_reaper =
+            DetachedIoReaper::spawn(Some(Arc::clone(&hooks))).unwrap();
+        let wp_t = Arc::clone(&w_parent);
+        let wc_t = Arc::clone(&w_cancel);
+        let wh_t = Arc::clone(&hooks);
+        let wt_t = Arc::clone(&w_tracker);
+        let wr_t = w_reaper.clone();
+        let writer = std::thread::spawn(move || {
+            write_overlapped_cancellable(
+                &wp_t,
+                &wc_t,
+                &vec![b'A'; 262_144],
+                Duration::from_secs(5),
+                Some(&wh_t),
+                &wr_t,
+                &wt_t,
+            )
+        });
+        wait_gate(&w_pending, "write_io_pending");
+        w_cancel.trigger();
+        wait_gate(&c_entered, "cancel_io_entered");
+        let w_res = writer.join().expect("writer join");
+        assert!(
+            matches!(&w_res, Err(err) if err.kind() == io::ErrorKind::Interrupted),
+            "controlled write cancel must return Interrupted, got {w_res:?}"
+        );
+        assert!(!w_tracker.wait_idle_until(Instant::now()));
+        drop(_c_guard);
+        drop(w_child);
+        assert!(
+            w_tracker.wait_idle_until(Instant::now() + Duration::from_secs(5))
+        );
+    }
 }

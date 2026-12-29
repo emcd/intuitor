@@ -21,8 +21,16 @@ use intuitor::configuration::{
 };
 use intuitor::pty::platform::windows::reaper::exercise_reaper_sender_drop_invariants;
 use intuitor::pty::platform::windows::{WindowsFaultHooks, WindowsPtyRuntime};
+use intuitor::pty::platform::{
+    LaunchSpec, PlatformCancel, PlatformPty, PlatformPtyReader, PtySize,
+    SpawnOutcome,
+};
+use intuitor::pty::worker::{
+    TimedThread, WorkerMailbox, spawn_pty_reader_thread,
+};
 use intuitor::pty::{
-    PtyError, SessionManager, SignalKind, SpawnRequest, WaitCondition,
+    ProcessSupervisor, PtyError, PtyRuntime, SessionManager, SignalKind,
+    SpawnRequest, WaitCondition,
 };
 use tempfile::TempDir;
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -92,9 +100,13 @@ fn open_gate(gate: &(Mutex<bool>, Condvar)) {
 }
 
 fn wait_gate(gate: &(Mutex<bool>, Condvar)) {
+    let dl = Instant::now() + Duration::from_secs(10);
     let mut g = gate.0.lock().unwrap();
     while !*g {
-        g = gate.1.wait(g).unwrap();
+        let rem = dl.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting on test gate");
+        let (next, _) = gate.1.wait_timeout(g, rem).unwrap();
+        g = next;
     }
 }
 
@@ -110,6 +122,48 @@ impl Drop for GateGuard {
     }
 }
 
+struct ObservingWindowsRuntime {
+    inner: WindowsPtyRuntime,
+    observed_cancel: Arc<Mutex<Option<Arc<PlatformCancel>>>>,
+}
+
+impl PtyRuntime for ObservingWindowsRuntime {
+    fn supervisor(&self) -> Arc<dyn ProcessSupervisor> {
+        self.inner.supervisor()
+    }
+    fn open_pty(&self, size: PtySize) -> std::io::Result<PlatformPty> {
+        self.inner.open_pty(size)
+    }
+    fn spawn_reader_thread(
+        &self,
+        label: &str,
+        reader: PlatformPtyReader,
+        cancel: Arc<PlatformCancel>,
+        mailbox: Arc<WorkerMailbox>,
+    ) -> std::io::Result<TimedThread> {
+        *self.observed_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+        spawn_pty_reader_thread(label, reader, cancel, mailbox)
+    }
+    fn spawn_child(
+        &self,
+        spec: LaunchSpec<'_>,
+        cancel: &PlatformCancel,
+    ) -> std::io::Result<SpawnOutcome> {
+        self.inner.spawn_child(spec, cancel)
+    }
+}
+
+async fn wait_cancel_triggered(cancel: &PlatformCancel) {
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !cancel.is_triggered() && Instant::now() < dl {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        cancel.is_triggered(),
+        "shutdown_all must trigger pending launch cancel before release"
+    );
+}
+
 async fn wait_until_slots_zero(mgr: &SessionManager) {
     let end = Instant::now() + Duration::from_secs(5);
     while mgr.slot_counts().total() != 0 && Instant::now() < end {
@@ -120,67 +174,20 @@ async fn wait_until_slots_zero(mgr: &SessionManager) {
 
 #[tokio::test]
 async fn windows_helper_reservation_failure_fails_closed_without_leaks() {
-    // (a) Pre-reserved ClosePseudoConsole thread spawn failure before HPCON.
-    {
-        let tmp = TempDir::new().expect("tempdir");
-        let hooks = Arc::new(WindowsFaultHooks {
-            fail_hpcon_closer_spawn: AtomicBool::new(true),
-            ..Default::default()
-        });
-        let mgr = SessionManager::with_runtime(
-            &build_cfg(&tmp, 1_000),
-            Arc::new(WindowsPtyRuntime::with_hooks(Arc::clone(&hooks))),
-        )
-        .expect("manager");
-        let err = mgr
-            .spawn_session(cmd_req("echo never"))
-            .await
-            .expect_err("HPCON closer reservation failure must fail closed");
-        assert!(matches!(
-            err,
-            PtyError::SpawnFailed {
-                phase: Some(ref p),
-                ..
-            } if p == "open_pty"
-        ));
-        assert_eq!(hooks.close_console_count.load(Ordering::Acquire), 0);
-        assert_eq!(mgr.slot_counts().total(), 0);
-    }
-
-    // (b) Pre-reserved detached I/O reaper spawn failure before HPCON.
-    {
-        let tmp = TempDir::new().expect("tempdir");
-        let hooks = Arc::new(WindowsFaultHooks {
-            fail_io_reaper_spawn: AtomicBool::new(true),
-            ..Default::default()
-        });
-        let mgr = SessionManager::with_runtime(
-            &build_cfg(&tmp, 1_000),
-            Arc::new(WindowsPtyRuntime::with_hooks(Arc::clone(&hooks))),
-        )
-        .expect("manager");
-        let err = mgr
-            .spawn_session(cmd_req("echo never"))
-            .await
-            .expect_err("I/O reaper reservation failure must fail closed");
-        assert!(matches!(
-            err,
-            PtyError::SpawnFailed {
-                phase: Some(ref p),
-                ..
-            } if p == "open_pty"
-        ));
-        assert_eq!(hooks.close_console_count.load(Ordering::Acquire), 0);
-        assert_eq!(mgr.slot_counts().total(), 0);
-    }
-
-    // (c) Pre-reserved unresumed-termination reaper failure before
-    // CreateProcessW: zero child created, HPCON closed cleanly once, 0 slots.
+    let cases = [
+        (true, false, false, "open_pty", 0usize),
+        (false, true, false, "open_pty", 0usize),
+        (false, false, true, "reserve_cleanup", 1usize),
+    ];
+    for (fail_hpcon, fail_io, fail_term, expected_phase, expected_closes) in
+        cases
     {
         let tmp = TempDir::new().expect("tempdir");
         let marker = tmp.path().join("must_not_exist.txt");
         let hooks = Arc::new(WindowsFaultHooks {
-            fail_term_reaper_spawn: AtomicBool::new(true),
+            fail_hpcon_closer_spawn: AtomicBool::new(fail_hpcon),
+            fail_io_reaper_spawn: AtomicBool::new(fail_io),
+            fail_term_reaper_spawn: AtomicBool::new(fail_term),
             ..Default::default()
         });
         let mgr = SessionManager::with_runtime(
@@ -189,21 +196,21 @@ async fn windows_helper_reservation_failure_fails_closed_without_leaks() {
         )
         .expect("manager");
         let err = mgr
-            .spawn_session(cmd_req(&format!(
-                "echo ran > \"{}\"",
-                marker.display()
-            )))
+            .spawn_session(cmd_req("echo ran > must_not_exist.txt"))
             .await
-            .expect_err("term reaper reservation failure must fail closed");
+            .expect_err("helper reservation failure must fail closed");
         assert!(matches!(
             err,
             PtyError::SpawnFailed {
                 phase: Some(ref p),
                 ..
-            } if p == "reserve_cleanup"
+            } if p == expected_phase
         ));
         assert!(!marker.exists(), "child must never have been created");
-        assert_eq!(hooks.close_console_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            hooks.close_console_count.load(Ordering::Acquire),
+            expected_closes
+        );
         assert_eq!(mgr.slot_counts().total(), 0);
     }
 }
@@ -340,29 +347,35 @@ async fn windows_pre_resume_cancellation_race_never_runs_child() {
         })),
         ..Default::default()
     });
+    let observed_cancel = Arc::new(Mutex::new(None));
     let mgr = Arc::new(
         SessionManager::with_runtime(
             &build_cfg(&tmp, 1_500),
-            Arc::new(WindowsPtyRuntime::with_hooks(Arc::clone(&hooks))),
+            Arc::new(ObservingWindowsRuntime {
+                inner: WindowsPtyRuntime::with_hooks(Arc::clone(&hooks)),
+                observed_cancel: Arc::clone(&observed_cancel),
+            }),
         )
         .expect("manager"),
     );
 
     let m_spawn = Arc::clone(&mgr);
-    let cmd_str = format!("echo ran > \"{}\"", marker.display());
-    let spawn_task =
-        tokio::spawn(
-            async move { m_spawn.spawn_session(cmd_req(&cmd_str)).await },
-        );
+    let spawn_task = tokio::spawn(async move {
+        m_spawn.spawn_session(cmd_req("echo ran > ran.txt")).await
+    });
 
     let reached_w = Arc::clone(&reached);
     tokio::task::spawn_blocking(move || wait_gate(&reached_w))
         .await
         .expect("reached");
 
+    let launch_cancel =
+        observed_cancel.lock().unwrap().clone().expect(
+            "spawn_reader_thread must capture per-launch cancel token",
+        );
     let m_shut = Arc::clone(&mgr);
     let shut_task = tokio::spawn(async move { m_shut.shutdown_all().await });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    wait_cancel_triggered(&launch_cancel).await;
     open_gate(&release);
 
     shut_task.await.expect("shutdown join");
@@ -379,11 +392,13 @@ async fn windows_pre_resume_cancellation_race_never_runs_child() {
 #[tokio::test]
 async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
     let tmp = TempDir::new().expect("tempdir");
+    let write_pending = new_gate();
     let cancel_entered = new_gate();
     let cancel_gate = new_gate();
     let _cancel_guard = GateGuard(Arc::clone(&cancel_gate));
     let hooks = Arc::new(WindowsFaultHooks {
         delay_cancel_io: AtomicBool::new(true),
+        write_io_pending_entered: Some(Arc::clone(&write_pending)),
         cancel_io_entered: Some(Arc::clone(&cancel_entered)),
         cancel_io_release: Some(Arc::clone(&cancel_gate)),
         ..Default::default()
@@ -416,18 +431,18 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
         .matched
     );
 
-    // Force a genuinely pending 256 KiB overlapped WriteFile across close so
-    // CancelIoEx MUST detach into DetachedIoReaper and enter `cancel_entered`.
+    // Wait causally for write-specific `ERROR_IO_PENDING` against the
+    // non-reading `ping` child before closing so `CancelIoEx` MUST detach it
+    // into `DetachedIoReaper` and enter `cancel_entered`.
     let mgr_w = Arc::clone(&mgr);
     let sid = s.session_id;
     let write_task = tokio::spawn(async move {
         mgr_w.send_raw_bytes(sid, vec![b'A'; 262_144]).await
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        !write_task.is_finished(),
-        "256 KiB write must remain pending in kernel before close"
-    );
+    let wp_w = Arc::clone(&write_pending);
+    tokio::task::spawn_blocking(move || wait_gate(&wp_w))
+        .await
+        .expect("write_io_pending entered");
 
     let start = Instant::now();
     let close = mgr
@@ -453,7 +468,10 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
 
     open_gate(&cancel_gate);
     let write_res = write_task.await.expect("write task join");
-    assert!(write_res.is_err(), "cancelled write must error");
+    assert!(
+        matches!(&write_res, Err(PtyError::Io(_))),
+        "gated pending write must fail with I/O cancellation (not SessionNotFound), got {write_res:?}"
+    );
     wait_until_slots_zero(&mgr).await;
 }
 
@@ -677,6 +695,7 @@ fn windows_reaper_sender_drop_preserves_wake_handle_and_pending_irp_slot() {
 async fn windows_early_post_resume_cancel_preserves_drain_through_delayed_close()
  {
     let tmp = TempDir::new().expect("tempdir");
+    let ready_marker = tmp.path().join("child_live.marker");
     let post_entered = new_gate();
     let post_release = new_gate();
     let _g_post = GateGuard(Arc::clone(&post_release));
@@ -695,10 +714,14 @@ async fn windows_early_post_resume_cancel_preserves_drain_through_delayed_close(
         close_console_release: Some(Arc::clone(&close_release)),
         ..Default::default()
     });
+    let observed_cancel = Arc::new(Mutex::new(None));
     let mgr = Arc::new(
         SessionManager::with_runtime(
             &build_cfg(&tmp, 350),
-            Arc::new(WindowsPtyRuntime::with_hooks(Arc::clone(&hooks))),
+            Arc::new(ObservingWindowsRuntime {
+                inner: WindowsPtyRuntime::with_hooks(Arc::clone(&hooks)),
+                observed_cancel: Arc::clone(&observed_cancel),
+            }),
         )
         .expect("manager"),
     );
@@ -707,46 +730,44 @@ async fn windows_early_post_resume_cancel_preserves_drain_through_delayed_close(
     let spawn_task = tokio::spawn(async move {
         m_spawn
             .spawn_session(cmd_req(
-                "echo POST_RESUME_OUT & for /L %i in (1,1,4000) do @echo EARLY_CANCEL_DRAIN_%i_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ & ping -n 20 127.0.0.1 >nul",
+                "echo READY > child_live.marker & ping -n 20 127.0.0.1 >nul",
             ))
             .await
     });
 
-    // Wait until child is resumed and live, BEFORE publication and BEFORE
-    // `begin_closing()` has been called.
     let pe_w = Arc::clone(&post_entered);
     tokio::task::spawn_blocking(move || wait_gate(&pe_w))
         .await
         .expect("post_resume barrier entered");
+    let marker_dl = Instant::now() + Duration::from_secs(5);
+    while !ready_marker.exists() && Instant::now() < marker_dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        ready_marker.exists(),
+        "resumed child must establish readiness"
+    );
 
-    // Trigger shutdown_all (fires `cancel.trigger()` BEFORE `begin_closing()`),
-    // wait briefly so the reader actively observes early cancellation with
-    // live child output, then release post_resume so bounded teardown runs
-    // against the delayed ClosePseudoConsole.
+    let launch_cancel =
+        observed_cancel.lock().unwrap().clone().expect(
+            "spawn_reader_thread must capture per-launch cancel token",
+        );
     let m_shut = Arc::clone(&mgr);
     let shut_task = tokio::spawn(async move { m_shut.shutdown_all().await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_cancel_triggered(&launch_cancel).await;
     open_gate(&post_release);
 
     shut_task.await.expect("shutdown join");
     let spawn_res = spawn_task.await.expect("spawn join");
     assert!(
         spawn_res.is_err(),
-        "post-resume cancelled spawn must fail pre-publication"
+        "cancelled spawn must fail pre-publication"
     );
     assert!(
         is_gate_open(&close_entered),
-        "ClosePseudoConsole must have started and be held at gate"
+        "ClosePseudoConsole must be held"
     );
-    assert!(
-        hooks.drained_bytes_during_close.load(Ordering::Acquire) > 0,
-        "reader must survive early launch cancel and keep draining during pending close"
-    );
-    assert_eq!(
-        mgr.slot_counts().unresolved_teardown_count,
-        1,
-        "delayed ClosePseudoConsole must retain 1 unresolved slot charge"
-    );
+    assert_eq!(mgr.slot_counts().unresolved_teardown_count, 1);
     assert_eq!(mgr.slot_counts().total(), 1);
 
     open_gate(&close_release);

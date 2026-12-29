@@ -374,9 +374,17 @@ async fn delayed_lifecycle_reply_retains_slot_until_lifecycle_thread_exits() {
 #[tokio::test]
 async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finish()
  {
+    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            open_gate(&self.0);
+        }
+    }
+
     struct DelayedReapSupervisor {
         inner: UnixProcessSupervisor,
         release_reap: Arc<(Mutex<bool>, Condvar)>,
+        reap_done: Arc<(Mutex<bool>, Condvar)>,
     }
     impl ProcessSupervisor for DelayedReapSupervisor {
         fn probe_exit_no_reap(&self, pid: u32) -> WaitProbe {
@@ -386,7 +394,11 @@ async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finis
             if !*self.release_reap.0.lock().unwrap() {
                 return ReapProbe::StillRunning;
             }
-            self.inner.try_reap(pid)
+            let res = self.inner.try_reap(pid);
+            if matches!(res, ReapProbe::Reaped(_) | ReapProbe::OwnershipLost) {
+                open_gate(&self.reap_done);
+            }
+            res
         }
         fn signal_group(
             &self,
@@ -433,10 +445,14 @@ async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finis
 
     let tmp = TempDir::new().expect("tempdir");
     let release_reap = Arc::new((Mutex::new(false), Condvar::new()));
+    let _reap_guard = GateGuard(Arc::clone(&release_reap));
+    let reap_done = Arc::new((Mutex::new(false), Condvar::new()));
     let release_reader = Arc::new((Mutex::new(false), Condvar::new()));
+    let _reader_guard = GateGuard(Arc::clone(&release_reader));
     let sup = Arc::new(DelayedReapSupervisor {
         inner: UnixProcessSupervisor,
         release_reap: Arc::clone(&release_reap),
+        reap_done: Arc::clone(&reap_done),
     });
     let mgr = SessionManager::with_runtime(
         &build_config(&tmp, &[]),
@@ -493,10 +509,25 @@ async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finis
     // Exactly ONE unresolved slot charge covers both reaper and reader.
     assert_eq!(mgr.slot_counts().unresolved_teardown_count, 1);
 
-    // Release ONLY the reaper: reader is still blocked, so the single slot MUST
-    // remain charged until reader ALSO finishes!
+    // Release ONLY the reaper and wait causally for terminal reap completion:
+    // reader is still blocked, so the single slot MUST remain charged.
     open_gate(&release_reap);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let reap_done_w = Arc::clone(&reap_done);
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut g = reap_done_w.0.lock().unwrap();
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "delayed reaper never reached terminal reap"
+            );
+            let (next, _) = reap_done_w.1.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+    })
+    .await
+    .expect("join reap_done");
     assert_eq!(
         mgr.slot_counts().unresolved_teardown_count,
         1,

@@ -1,7 +1,7 @@
 //! Hermetic Zig-free unit tests for the isolated `capture` engine.
 
 use std::fs;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -404,31 +404,63 @@ fn oversized_raster_budget_refused_before_allocation() {
 
 #[tokio::test]
 async fn cancelled_capture_keeps_permit_until_blocking_worker_finishes() {
+    use std::sync::{Condvar, Mutex};
+
+    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let mut g = self.0.0.lock().unwrap();
+            *g = true;
+            self.0.1.notify_all();
+        }
+    }
+
     let admission = CaptureAdmission::new(1, 1);
     let permit = admission.acquire_permit().await.expect("acquire permit");
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard = GateGuard(Arc::clone(&release));
     let entered_w = Arc::clone(&entered);
     let release_w = Arc::clone(&release);
 
     let handle = tokio::spawn(async move {
         CaptureAdmission::run_blocking_with_permit(permit, move || {
-            entered_w.wait();
-            release_w.wait();
+            {
+                let mut g = entered_w.0.lock().unwrap();
+                *g = true;
+                entered_w.1.notify_all();
+            }
+            let mut g = release_w.0.lock().unwrap();
+            while !*g {
+                g = release_w.1.wait(g).unwrap();
+            }
             Ok(())
         })
         .await
     });
 
-    // Wait until the blocking worker actually holds the permit.
-    tokio::task::spawn_blocking(move || entered.wait())
-        .await
-        .expect("join barrier");
+    // Wait causally until the blocking worker actually holds the permit.
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut g = entered.0.lock().unwrap();
+        while !*g {
+            let rem =
+                deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "blocking worker never entered closure");
+            let (next, _) = entered.1.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+    })
+    .await
+    .expect("join entered wait");
 
-    // Cancel the async caller while blocking work is still running.
+    // Cancel the async caller while the blocking worker is still held at
+    // `release`; verified cancelled join is sufficient with zero sleep.
     handle.abort();
-    let _ = handle.await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let join_err = handle
+        .await
+        .expect_err("aborted task must return JoinError");
+    assert!(join_err.is_cancelled());
 
     // Permit MUST still be held by the blocking worker.
     assert_eq!(admission.available_permits(), 0);
@@ -436,11 +468,10 @@ async fn cancelled_capture_keeps_permit_until_blocking_worker_finishes() {
     // Fill the single queue slot, then verify the next caller hits overflow.
     let adm_q = admission.clone();
     let waiter = tokio::spawn(async move { adm_q.acquire_permit().await });
-    // Spin until the waiter registers in the queue.
-    for _ in 0..50 {
-        if admission.queued_count() == 1 {
-            break;
-        }
+    let q_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while admission.queued_count() != 1
+        && std::time::Instant::now() < q_deadline
+    {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(admission.queued_count(), 1);
@@ -454,9 +485,11 @@ async fn cancelled_capture_keeps_permit_until_blocking_worker_finishes() {
     ));
 
     // Release the blocking worker; permit transfers cleanly to the queued waiter.
-    tokio::task::spawn_blocking(move || release.wait())
-        .await
-        .expect("release worker");
+    {
+        let mut g = release.0.lock().unwrap();
+        *g = true;
+        release.1.notify_all();
+    }
     let waiter_permit =
         waiter.await.expect("join").expect("acquire after release");
     drop(waiter_permit);

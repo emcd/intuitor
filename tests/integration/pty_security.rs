@@ -8,10 +8,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
-use intuitor::capture::ImageFormat;
 use intuitor::configuration::{
     CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR, Cli, Configuration,
 };
@@ -21,13 +20,15 @@ use intuitor::pty::platform::unix::{
     open_owned_pty, spawn_direct_unix_with_mode,
 };
 use intuitor::pty::platform::{
-    LaunchSpec, PlatformCancel, SpawnOutcome, from_unix_spawn_outcome,
-    spawn_direct_unix_platform,
+    LaunchSpec, PlatformCancel, PlatformPtyReader, SpawnOutcome,
+    from_unix_spawn_outcome, spawn_direct_unix_platform,
+};
+use intuitor::pty::worker::{
+    TimedThread, WorkerMailbox, spawn_pty_reader_thread,
 };
 use intuitor::pty::{
-    CaptureRequest, GroupState, ImageDelivery, ProcessSupervisor, PtyError,
-    PtyRuntime, PtySize, ReapProbe, SessionManager, SignalKind, SpawnRequest,
-    WaitCondition, WaitProbe,
+    GroupState, ProcessSupervisor, PtyError, PtyRuntime, PtySize, ReapProbe,
+    SessionManager, SignalKind, SpawnRequest, WaitCondition, WaitProbe,
 };
 use tempfile::TempDir;
 
@@ -54,6 +55,21 @@ fn build_config(tmp: &TempDir, extra_args: &[&str]) -> Configuration {
     );
     Configuration::load_with_context(&opts, tmp.path(), &env, true)
         .expect("load config")
+}
+
+fn sh_req(script: &str) -> SpawnRequest {
+    SpawnRequest {
+        command: "/bin/sh".to_string(),
+        args: Some(vec!["-c".to_string(), script.to_string()]),
+        cwd: None,
+        env: None,
+        cols: None,
+        rows: None,
+        term: None,
+        color_depth: None,
+        kitty_graphics: None,
+        kitty_keyboard: None,
+    }
 }
 
 fn make_non_cloexec_pipe() -> (OwnedFd, OwnedFd) {
@@ -111,19 +127,10 @@ async fn inherited_non_cloexec_fd_is_closed_and_parallel_launches_succeed() {
         let m = Arc::clone(&mgr);
         let code = py.clone();
         tasks.push(tokio::spawn(async move {
-            m.spawn_session(SpawnRequest {
-                command: "python3".to_string(),
-                args: Some(vec!["-u".to_string(), "-c".to_string(), code]),
-                cwd: None,
-                env: None,
-                cols: None,
-                rows: None,
-                term: None,
-                color_depth: None,
-                kitty_graphics: None,
-                kitty_keyboard: None,
-            })
-            .await
+            let mut req = sh_req("");
+            req.command = "python3".to_string();
+            req.args = Some(vec!["-u".to_string(), "-c".to_string(), code]);
+            m.spawn_session(req).await
         }));
     }
     let mut ids = Vec::new();
@@ -141,33 +148,27 @@ async fn inherited_non_cloexec_fd_is_closed_and_parallel_launches_succeed() {
     assert_eq!(rc, 0, "no child may hold parent's non-CLOEXEC write fd");
 
     for id in ids {
+        let seen = mgr
+            .wait_for(
+                id,
+                WaitCondition::Text {
+                    needle: "FD_CLOSED_EBADF".to_string(),
+                },
+                3_000,
+                None,
+            )
+            .await
+            .expect("wait child EBADF output");
+        assert!(
+            seen.matched,
+            "child must report FD_CLOSED_EBADF on inherited fd"
+        );
         let w = mgr
             .wait_for(id, WaitCondition::Exit, 3_000, None)
             .await
             .expect("wait exit");
         assert!(w.matched);
         assert_eq!(w.exit_status, Some(0));
-        let snap = mgr
-            .capture_session(
-                id,
-                CaptureRequest {
-                    delivery: ImageDelivery::None,
-                    format: ImageFormat::Png,
-                    crop: None,
-                    since_frame_hash: None,
-                    skip_if_unchanged: false,
-                    include_scrollback: None,
-                    include_styles: false,
-                    quiesced: true,
-                },
-            )
-            .await
-            .expect("snap");
-        assert!(
-            snap.text.contains("FD_CLOSED_EBADF"),
-            "child must see EBADF on inherited fd; got:\n{}",
-            snap.text
-        );
         let _ = mgr.close_session(id, SignalKind::SigTerm, None).await;
     }
     assert_eq!(mgr.slot_counts().total(), 0);
@@ -421,18 +422,7 @@ async fn handoff_echild_ownership_loss_performs_zero_further_pid_or_pgid_ops()
     .expect("manager");
 
     let err = mgr
-        .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
-            cwd: None,
-            env: None,
-            cols: None,
-            rows: None,
-            term: None,
-            color_depth: None,
-            kitty_graphics: None,
-            kitty_keyboard: None,
-        })
+        .spawn_session(sh_req("exit 0"))
         .await
         .expect_err("ECHILD at handoff must fail spawn");
     assert!(matches!(
@@ -453,14 +443,36 @@ async fn handoff_echild_ownership_loss_performs_zero_further_pid_or_pgid_ops()
 #[tokio::test]
 async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns()
  {
+    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            if let Ok(mut g) = lock.lock() {
+                *g = true;
+                cvar.notify_all();
+            }
+        }
+    }
+
     struct PausedPrePublishRuntime {
         reached: Arc<(Mutex<bool>, Condvar)>,
         release: Arc<(Mutex<bool>, Condvar)>,
         observed_pid: Arc<Mutex<Option<u32>>>,
+        observed_cancel: Arc<Mutex<Option<Arc<PlatformCancel>>>>,
     }
     impl PtyRuntime for PausedPrePublishRuntime {
         fn supervisor(&self) -> Arc<dyn ProcessSupervisor> {
             Arc::new(UnixProcessSupervisor)
+        }
+        fn spawn_reader_thread(
+            &self,
+            label: &str,
+            reader: PlatformPtyReader,
+            cancel: Arc<PlatformCancel>,
+            mailbox: Arc<WorkerMailbox>,
+        ) -> std::io::Result<TimedThread> {
+            *self.observed_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+            spawn_pty_reader_thread(label, reader, cancel, mailbox)
         }
         fn spawn_child(
             &self,
@@ -498,7 +510,9 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
     let tmp = TempDir::new().expect("tempdir");
     let reached = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard = GateGuard(Arc::clone(&release));
     let observed_pid = Arc::new(Mutex::new(None));
+    let observed_cancel = Arc::new(Mutex::new(None));
     let mgr = Arc::new(
         SessionManager::with_runtime(
             &build_config(&tmp, &["--shutdown-timeout-ms", "600"]),
@@ -506,6 +520,7 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
                 reached: Arc::clone(&reached),
                 release: Arc::clone(&release),
                 observed_pid: Arc::clone(&observed_pid),
+                observed_cancel: Arc::clone(&observed_cancel),
             }),
         )
         .expect("manager"),
@@ -513,36 +528,38 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
 
     let m_spawn = Arc::clone(&mgr);
     let spawn_task = tokio::spawn(async move {
-        m_spawn
-            .spawn_session(SpawnRequest {
-                command: "/bin/sh".to_string(),
-                args: Some(vec!["-c".to_string(), "sleep 10".to_string()]),
-                cwd: None,
-                env: None,
-                cols: None,
-                rows: None,
-                term: None,
-                color_depth: None,
-                kitty_graphics: None,
-                kitty_keyboard: None,
-            })
-            .await
+        m_spawn.spawn_session(sh_req("sleep 10")).await
     });
 
     let reached_w = Arc::clone(&reached);
     tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let (lock, cvar) = &*reached_w;
         let mut g = lock.lock().unwrap();
         while !*g {
-            g = cvar.wait(g).unwrap();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for pre-publish gate");
+            let (next, _) = cvar.wait_timeout(g, rem).unwrap();
+            g = next;
         }
     })
     .await
     .expect("wait reached");
 
+    let launch_cancel =
+        observed_cancel.lock().unwrap().clone().expect(
+            "spawn_reader_thread must capture per-launch cancel token",
+        );
     let m_shut = Arc::clone(&mgr);
     let shut_task = tokio::spawn(async move { m_shut.shutdown_all().await });
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while !launch_cancel.is_triggered() && Instant::now() < cancel_deadline {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        launch_cancel.is_triggered(),
+        "shutdown_all must trigger pending launch cancel before gate release"
+    );
 
     {
         let (lock, cvar) = &*release;
@@ -564,20 +581,7 @@ async fn shutdown_all_blocks_in_flight_launch_publication_and_rejects_new_spawns
     let pid = observed_pid.lock().unwrap().expect("forked pid");
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
 
-    let late = mgr
-        .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
-            cwd: None,
-            env: None,
-            cols: None,
-            rows: None,
-            term: None,
-            color_depth: None,
-            kitty_graphics: None,
-            kitty_keyboard: None,
-        })
-        .await;
+    let late = mgr.spawn_session(sh_req("exit 0")).await;
     assert!(matches!(late, Err(PtyError::SessionClosed(_))));
 }
 
@@ -624,18 +628,7 @@ async fn injected_lifecycle_thread_start_failure_reaps_child_inline_without_pani
     .expect("manager");
 
     let err = mgr
-        .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "sleep 10".to_string()]),
-            cwd: None,
-            env: None,
-            cols: None,
-            rows: None,
-            term: None,
-            color_depth: None,
-            kitty_graphics: None,
-            kitty_keyboard: None,
-        })
+        .spawn_session(sh_req("sleep 10"))
         .await
         .expect_err("lifecycle thread start failure must fail spawn cleanly");
     match err {

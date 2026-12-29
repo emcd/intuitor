@@ -53,9 +53,42 @@ fn build_config(tmp: &TempDir, extra_args: &[&str]) -> Configuration {
         .expect("load config")
 }
 
+struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        signal_gate(&self.0);
+    }
+}
+
+fn signal_gate(gate: &(Mutex<bool>, Condvar)) {
+    let mut g = gate.0.lock().unwrap();
+    *g = true;
+    gate.1.notify_all();
+}
+
+async fn wait_gate_bounded_async(
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    label: &'static str,
+) {
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut g = gate.0.lock().unwrap();
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for gate: {label}");
+            let (next, _) = gate.1.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+    })
+    .await
+    .expect("join gate wait");
+}
+
 struct DelayedReapSup {
     inner: UnixProcessSupervisor,
     release_reap: Arc<(Mutex<bool>, Condvar)>,
+    reap_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl ProcessSupervisor for DelayedReapSup {
@@ -67,7 +100,11 @@ impl ProcessSupervisor for DelayedReapSup {
         if !*self.release_reap.0.lock().unwrap() {
             return ReapProbe::StillRunning;
         }
-        self.inner.try_reap(pid)
+        let res = self.inner.try_reap(pid);
+        if matches!(res, ReapProbe::Reaped(_) | ReapProbe::OwnershipLost) {
+            signal_gate(&self.reap_done);
+        }
+        res
     }
 
     fn signal_group(&self, pgid: u32, signal: SignalKind) -> Result<(), i32> {
@@ -87,6 +124,7 @@ impl ProcessSupervisor for DelayedReapSup {
 struct FailingStartDelayedCleanupRuntime {
     sup: Arc<DelayedReapSup>,
     release_reader: Arc<(Mutex<bool>, Condvar)>,
+    reader_done: Arc<(Mutex<bool>, Condvar)>,
     observed_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -117,8 +155,10 @@ impl PtyRuntime for FailingStartDelayedCleanupRuntime {
         mailbox: Arc<WorkerMailbox>,
     ) -> std::io::Result<TimedThread> {
         let rel = Arc::clone(&self.release_reader);
+        let done = Arc::clone(&self.reader_done);
         let inner = spawn_pty_reader_thread(label, reader, cancel, mailbox)?;
         TimedThread::spawn(format!("test-delay-rd-{label}"), move || {
+            let _done_guard = GateGuard(done);
             let _ = inner.join_until(Instant::now() + Duration::from_secs(5));
             let (lock, cvar) = &*rel;
             let mut g = lock.lock().unwrap();
@@ -267,17 +307,23 @@ async fn injected_lifecycle_start_failure_keeps_owner_through_delayed_reap_and_h
  {
     let tmp = TempDir::new().expect("tempdir");
     let release_reap = Arc::new((Mutex::new(false), Condvar::new()));
+    let _g_reap = GateGuard(Arc::clone(&release_reap));
+    let reap_done = Arc::new((Mutex::new(false), Condvar::new()));
     let release_reader = Arc::new((Mutex::new(false), Condvar::new()));
+    let _g_reader = GateGuard(Arc::clone(&release_reader));
+    let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
     let observed_pid = Arc::new(Mutex::new(None));
     let sup = Arc::new(DelayedReapSup {
         inner: UnixProcessSupervisor,
         release_reap: Arc::clone(&release_reap),
+        reap_done: Arc::clone(&reap_done),
     });
     let mgr = SessionManager::with_runtime(
         &build_config(&tmp, &["--shutdown-timeout-ms", "150"]),
         Arc::new(FailingStartDelayedCleanupRuntime {
             sup,
             release_reader: Arc::clone(&release_reader),
+            reader_done: Arc::clone(&reader_done),
             observed_pid: Arc::clone(&observed_pid),
         }),
     )
@@ -313,13 +359,10 @@ async fn injected_lifecycle_start_failure_keeps_owner_through_delayed_reap_and_h
     assert!(mgr.list_sessions().await.is_empty());
     assert_eq!(mgr.slot_counts().unresolved_teardown_count, 1);
 
-    // Release ONLY reap first: unfinished reader MUST keep slot charged.
-    {
-        let (lock, cvar) = &*release_reap;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Release ONLY reap first and wait causally for terminal reap: unfinished
+    // reader MUST keep slot charged.
+    signal_gate(&release_reap);
+    wait_gate_bounded_async(Arc::clone(&reap_done), "reap_done").await;
     assert_eq!(
         mgr.slot_counts().unresolved_teardown_count,
         1,
@@ -327,11 +370,8 @@ async fn injected_lifecycle_start_failure_keeps_owner_through_delayed_reap_and_h
     );
 
     // Now release reader helper: both reap and helper done -> charge = 0.
-    {
-        let (lock, cvar) = &*release_reader;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
+    signal_gate(&release_reader);
+    wait_gate_bounded_async(Arc::clone(&reader_done), "reader_done").await;
     let deadline = Instant::now() + Duration::from_secs(2);
     while mgr.slot_counts().total() != 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -346,17 +386,23 @@ async fn injected_lifecycle_start_failure_keeps_owner_through_helper_then_delaye
  {
     let tmp = TempDir::new().expect("tempdir");
     let release_reap = Arc::new((Mutex::new(false), Condvar::new()));
+    let _g_reap = GateGuard(Arc::clone(&release_reap));
+    let reap_done = Arc::new((Mutex::new(false), Condvar::new()));
     let release_reader = Arc::new((Mutex::new(false), Condvar::new()));
+    let _g_reader = GateGuard(Arc::clone(&release_reader));
+    let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
     let observed_pid = Arc::new(Mutex::new(None));
     let sup = Arc::new(DelayedReapSup {
         inner: UnixProcessSupervisor,
         release_reap: Arc::clone(&release_reap),
+        reap_done: Arc::clone(&reap_done),
     });
     let mgr = SessionManager::with_runtime(
         &build_config(&tmp, &["--shutdown-timeout-ms", "150"]),
         Arc::new(FailingStartDelayedCleanupRuntime {
             sup,
             release_reader: Arc::clone(&release_reader),
+            reader_done: Arc::clone(&reader_done),
             observed_pid: Arc::clone(&observed_pid),
         }),
     )
@@ -386,13 +432,10 @@ async fn injected_lifecycle_start_failure_keeps_owner_through_helper_then_delaye
     ));
     assert_eq!(mgr.slot_counts().unresolved_teardown_count, 1);
 
-    // Release ONLY reader helper first: delayed reap MUST keep slot charged.
-    {
-        let (lock, cvar) = &*release_reader;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Release ONLY reader helper first and wait causally for reader exit:
+    // delayed reap MUST keep slot charged.
+    signal_gate(&release_reader);
+    wait_gate_bounded_async(Arc::clone(&reader_done), "reader_done").await;
     assert_eq!(
         mgr.slot_counts().unresolved_teardown_count,
         1,
@@ -400,11 +443,8 @@ async fn injected_lifecycle_start_failure_keeps_owner_through_helper_then_delaye
     );
 
     // Now release reap: both helper and reap done -> charge = 0.
-    {
-        let (lock, cvar) = &*release_reap;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
+    signal_gate(&release_reap);
+    wait_gate_bounded_async(Arc::clone(&reap_done), "reap_done").await;
     let deadline = Instant::now() + Duration::from_secs(2);
     while mgr.slot_counts().total() != 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;

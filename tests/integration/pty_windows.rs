@@ -557,14 +557,16 @@ async fn windows_job_object_grandchild_escalation_and_leader_exit_wait() {
 }
 
 #[tokio::test]
-async fn windows_fast_exit_drains_output_and_busy_writer_cancels_cleanly() {
+async fn windows_fast_exit_drains_output_cleanly() {
     let tmp = TempDir::new().expect("tempdir");
     let mgr = Arc::new(
         SessionManager::from_configuration(&build_windows_config(&tmp, &[]))
             .expect("manager"),
     );
 
-    // Fast normal exit output drain.
+    // Fast normal exit output drain. Gated pending overlapped-pipe write
+    // cancellation is qualified separately in `pty_windows_faults` and
+    // `windows_io::tests`.
     let s = mgr
         .spawn_session(cmd_spawn_req(
             "echo WIN_FAST_EXIT_OK & exit /B 0",
@@ -588,52 +590,6 @@ async fn windows_fast_exit_drains_output_and_busy_writer_cancels_cleanly() {
         .await
         .expect("close fast");
     assert!(close.reaped);
-    assert_eq!(mgr.slot_counts().total(), 0);
-
-    // Overlapped pipe cancellation under demonstrably pending 256 KiB writer.
-    let s2 = mgr
-        .spawn_session(cmd_spawn_req(
-            "echo BUSY_READY & ping -n 20 127.0.0.1 >nul",
-            None,
-        ))
-        .await
-        .expect("spawn busy");
-    assert!(
-        mgr.wait_for(
-            s2.session_id,
-            WaitCondition::Text {
-                needle: "BUSY_READY".to_string(),
-            },
-            5_000,
-            None,
-        )
-        .await
-        .expect("wait busy")
-        .matched
-    );
-    let mgr_w = Arc::clone(&mgr);
-    let sid2 = s2.session_id;
-    let write_task = tokio::spawn(async move {
-        mgr_w.send_raw_bytes(sid2, vec![b'A'; 262_144]).await
-    });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        !write_task.is_finished(),
-        "256 KiB write against non-reading child must be pending during close"
-    );
-
-    let start = Instant::now();
-    let close2 = mgr
-        .close_session(s2.session_id, SignalKind::SigTerm, Some(800))
-        .await
-        .expect("close busy");
-    assert!(close2.reaped);
-    assert!(start.elapsed() < Duration::from_secs(3));
-    let write_res = write_task.await.expect("write task join");
-    assert!(
-        write_res.is_err(),
-        "pending overlapped writer must cancel/error on close, got {write_res:?}"
-    );
     assert_eq!(mgr.slot_counts().total(), 0);
 }
 

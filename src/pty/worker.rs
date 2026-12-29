@@ -176,6 +176,8 @@ struct MailboxInner {
     pty_cancelled: bool,
     commands: VecDeque<WorkerCommand>,
     shutdown: bool,
+    #[cfg(test)]
+    before_not_full_wait: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Shared zero-poll mailbox coordinating the cancellable PTY reader and
@@ -200,6 +202,8 @@ impl WorkerMailbox {
                 pty_cancelled: false,
                 commands: VecDeque::new(),
                 shutdown: false,
+                #[cfg(test)]
+                before_not_full_wait: None,
             }),
             not_full: Condvar::new(),
             worker_wake: Condvar::new(),
@@ -231,6 +235,10 @@ impl WorkerMailbox {
             return false;
         };
         while g.pty_chunks.len() >= self.capacity && !g.pty_cancelled {
+            #[cfg(test)]
+            if let Some(hook) = g.before_not_full_wait.as_ref() {
+                hook();
+            }
             let Ok(next) = self.not_full.wait(g) else {
                 return false;
             };
@@ -719,4 +727,54 @@ fn write_to_pty(
     writer
         .write_cancellable(cancel, bytes, PTY_CALLER_WRITE_TIMEOUT)
         .map_err(|e| PtyError::Io(format!("PTY write failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_blocked_sender_wakes_immediately_on_cancel_without_lost_notify()
+    {
+        let mailbox = WorkerMailbox::new(4);
+        for i in 0..4u8 {
+            assert!(mailbox.send_pty_chunk(vec![i]));
+        }
+        assert_eq!(mailbox.queued_chunk_count(), 4);
+
+        let waiting = Arc::new((Mutex::new(false), Condvar::new()));
+        let waiting_hook = Arc::clone(&waiting);
+        mailbox.inner.lock().unwrap().before_not_full_wait =
+            Some(Arc::new(move || {
+                let (lock, cvar) = &*waiting_hook;
+                if let Ok(mut g) = lock.lock() {
+                    *g = true;
+                    cvar.notify_all();
+                }
+            }));
+
+        let mb_sender = Arc::clone(&mailbox);
+        let sender = thread::spawn(move || mb_sender.send_pty_chunk(vec![99]));
+
+        let (lock, cvar) = &*waiting;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut g = lock.lock().unwrap();
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "sender never entered not_full.wait");
+            let (next, _) = cvar.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+        drop(g);
+
+        // Acquires the same `inner` mutex before signaling `not_full`, so the
+        // notification cannot be lost between the hook and `not_full.wait`.
+        mailbox.cancel_pty_input();
+
+        let accepted = sender.join().expect("sender thread must exit cleanly");
+        assert!(
+            !accepted,
+            "cancelled blocked send_pty_chunk must return false"
+        );
+    }
 }
