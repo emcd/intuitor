@@ -48,10 +48,14 @@ fn build_config(tmp: &TempDir, extra_args: &[&str]) -> Configuration {
 }
 
 fn wait_gate(gate: &(Mutex<bool>, Condvar)) {
+    let dl = Instant::now() + Duration::from_secs(10);
     let (lock, cvar) = gate;
     let mut g = lock.lock().unwrap();
     while !*g {
-        g = cvar.wait(g).unwrap();
+        let rem = dl.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting on teardown test gate");
+        let (next, _) = cvar.wait_timeout(g, rem).unwrap();
+        g = next;
     }
 }
 
@@ -59,6 +63,29 @@ fn open_gate(gate: &(Mutex<bool>, Condvar)) {
     let (lock, cvar) = gate;
     *lock.lock().unwrap() = true;
     cvar.notify_all();
+}
+
+struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        open_gate(&self.0);
+    }
+}
+
+fn sh_req(script: &str) -> SpawnRequest {
+    SpawnRequest {
+        command: "/bin/sh".to_string(),
+        args: Some(vec!["-c".to_string(), script.to_string()]),
+        cwd: None,
+        env: None,
+        cols: None,
+        rows: None,
+        term: None,
+        color_depth: None,
+        kitty_graphics: None,
+        kitty_keyboard: None,
+    }
 }
 
 #[tokio::test]
@@ -243,21 +270,7 @@ async fn helper_only_timeout_after_normal_reap_preserves_exit_and_retains_slot()
     )
     .expect("manager");
 
-    let s = mgr
-        .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
-            cwd: None,
-            env: None,
-            cols: None,
-            rows: None,
-            term: None,
-            color_depth: None,
-            kitty_graphics: None,
-            kitty_keyboard: None,
-        })
-        .await
-        .expect("spawn");
+    let s = mgr.spawn_session(sh_req("exit 0")).await.expect("spawn");
     assert!(
         mgr.wait_for(s.session_id, WaitCondition::Exit, 3_000, None)
             .await
@@ -329,21 +342,7 @@ async fn delayed_lifecycle_reply_retains_slot_until_lifecycle_thread_exits() {
     )
     .expect("manager");
 
-    let s = mgr
-        .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
-            cwd: None,
-            env: None,
-            cols: None,
-            rows: None,
-            term: None,
-            color_depth: None,
-            kitty_graphics: None,
-            kitty_keyboard: None,
-        })
-        .await
-        .expect("spawn");
+    let s = mgr.spawn_session(sh_req("exit 0")).await.expect("spawn");
     assert!(
         mgr.wait_for(s.session_id, WaitCondition::Exit, 3_000, None)
             .await
@@ -374,13 +373,6 @@ async fn delayed_lifecycle_reply_retains_slot_until_lifecycle_thread_exits() {
 #[tokio::test]
 async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finish()
  {
-    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
-    impl Drop for GateGuard {
-        fn drop(&mut self) {
-            open_gate(&self.0);
-        }
-    }
-
     struct DelayedReapSupervisor {
         inner: UnixProcessSupervisor,
         release_reap: Arc<(Mutex<bool>, Condvar)>,
@@ -463,21 +455,7 @@ async fn combined_helper_and_reaper_timeout_keeps_single_charge_until_both_finis
     )
     .expect("manager");
 
-    let s = mgr
-        .spawn_session(SpawnRequest {
-            command: "/bin/sh".to_string(),
-            args: Some(vec!["-c".to_string(), "exit 0".to_string()]),
-            cwd: None,
-            env: None,
-            cols: None,
-            rows: None,
-            term: None,
-            color_depth: None,
-            kitty_graphics: None,
-            kitty_keyboard: None,
-        })
-        .await
-        .expect("spawn");
+    let s = mgr.spawn_session(sh_req("exit 0")).await.expect("spawn");
     assert!(
         mgr.wait_for(s.session_id, WaitCondition::Exit, 3_000, None)
             .await
@@ -708,5 +686,90 @@ os._exit(0)
         .expect("close");
     let _ = flood_task.await;
     assert!(close.reaped);
+    assert_eq!(mgr.slot_counts().total(), 0);
+}
+
+#[tokio::test]
+async fn late_lifecycle_reply_preserves_forced_kill_and_exit_through_close_session()
+ {
+    struct GatedReapAfterKillSup {
+        inner: UnixProcessSupervisor,
+        release_reap: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl ProcessSupervisor for GatedReapAfterKillSup {
+        fn probe_exit_no_reap(&self, pid: u32) -> WaitProbe {
+            self.inner.probe_exit_no_reap(pid)
+        }
+        fn try_reap(&self, pid: u32) -> ReapProbe {
+            wait_gate(&self.release_reap);
+            self.inner.try_reap(pid)
+        }
+        fn signal_group(
+            &self,
+            pgid: u32,
+            signal: SignalKind,
+        ) -> Result<(), i32> {
+            self.inner.signal_group(pgid, signal)
+        }
+        fn inspect_group(&self, _: u32, _: u32, _: bool) -> GroupState {
+            GroupState::Unknown("simulated unknown group".to_string())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let release_reap = Arc::new((Mutex::new(false), Condvar::new()));
+    let _guard = GateGuard(Arc::clone(&release_reap));
+    let mgr = SessionManager::with_supervisor(
+        &build_config(&tmp, &[]),
+        Arc::new(GatedReapAfterKillSup {
+            inner: UnixProcessSupervisor,
+            release_reap: Arc::clone(&release_reap),
+        }),
+    )
+    .expect("manager");
+
+    let s = mgr
+        .spawn_session(sh_req("trap '' TERM; echo ARMED; sleep 30"))
+        .await
+        .expect("spawn");
+    assert!(
+        mgr.wait_for(
+            s.session_id,
+            WaitCondition::Text {
+                needle: "ARMED".to_string(),
+            },
+            3_000,
+            None,
+        )
+        .await
+        .expect("wait armed")
+        .matched
+    );
+
+    let close = mgr
+        .close_session(s.session_id, SignalKind::SigTerm, Some(240))
+        .await
+        .expect("close");
+    assert!(close.forced_kill, "fallback must preserve observed SIGKILL");
+    assert!(!close.reaped, "try_reap is still gated past manager cutoff");
+    assert_eq!(close.exit_status, Some(128 + libc::SIGKILL));
+    assert!(close.teardown_timed_out);
+    assert!(
+        close
+            .timed_out_components
+            .contains(&"child_reap".to_string())
+    );
+    assert!(
+        close
+            .timed_out_components
+            .contains(&"lifecycle_owner".to_string())
+    );
+    assert_eq!(mgr.slot_counts().unresolved_teardown_count, 1);
+
+    open_gate(&release_reap);
+    let end = Instant::now() + Duration::from_secs(2);
+    while mgr.slot_counts().total() != 0 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(mgr.slot_counts().total(), 0);
 }

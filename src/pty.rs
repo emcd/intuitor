@@ -2,6 +2,7 @@
 //! exclusive single-owner process supervision, and input/wait coordination.
 
 pub mod lifecycle;
+mod lifecycle_teardown;
 pub mod manager;
 mod manager_ops;
 mod manager_spawn;

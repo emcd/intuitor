@@ -1,21 +1,27 @@
 //! Exclusive single-owner direct-child exit observation, positive-PGID
 //! process-group cleanup, and `waitpid` reaping.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use super::lifecycle_teardown::{
+    execute_bounded_teardown, reclaim_permit_after_signals,
+};
+pub(super) use super::lifecycle_teardown::{
+    execute_bounded_teardown_inline, finish_reap_loop_inline,
+    wait_all_done_signals,
+};
 use super::platform::{
-    ChildExitStatus, GroupClearance, GroupState, ProcessSupervisor, ReapProbe,
-    SignalKind, WaitProbe,
+    ChildExitStatus, GroupClearance, ProcessSupervisor, ReapProbe, SignalKind,
+    WaitProbe,
 };
 use super::slots::{SessionSlotPermit, SlotBucket};
 
 const OBSERVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MAX_GRACE_DURATION: Duration = Duration::from_millis(200);
 
 /// Observed child lifecycle state broadcast immediately on exit or ownership
 /// loss.
@@ -69,11 +75,46 @@ impl Drop for DoneGuard {
     }
 }
 
+/// Live teardown progress updated monotonically inside the lifecycle owner so
+/// a late reply across `join_headroom` still preserves observed `SIGKILL`,
+/// `waitpid` reap, exit status, and `ECHILD` ownership-loss facts.
+#[derive(Default)]
+pub(super) struct TeardownProgress {
+    pub(super) forced_kill: AtomicBool,
+    pub(super) reaped: AtomicBool,
+    pub(super) ownership_lost: AtomicBool,
+    exit_status: Mutex<Option<ChildExitStatus>>,
+}
+
+impl TeardownProgress {
+    pub(super) fn record_exit(&self, status: ChildExitStatus) {
+        if let Ok(mut g) = self.exit_status.lock()
+            && g.is_none()
+        {
+            *g = Some(status);
+        }
+    }
+
+    fn snapshot_fallback(&self) -> LifecycleTeardownOutcome {
+        let reaped = self.reaped.load(Ordering::Acquire);
+        let ownership_lost = self.ownership_lost.load(Ordering::Acquire);
+        LifecycleTeardownOutcome {
+            exit_status: self.exit_status.lock().ok().and_then(|g| *g),
+            forced_kill: self.forced_kill.load(Ordering::Acquire),
+            reaped,
+            ownership_lost,
+            group_clearance: GroupClearance::Unknown,
+            child_reap_timed_out: !reaped && !ownership_lost,
+        }
+    }
+}
+
 /// Handle to the exclusive single lifecycle owner thread for one child.
 pub struct LifecycleHandle {
     cmd: Arc<CommandChannel>,
     join: Mutex<Option<JoinHandle<()>>>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    progress: Arc<TeardownProgress>,
 }
 
 impl LifecycleHandle {
@@ -132,8 +173,13 @@ impl LifecycleHandle {
             wake: Condvar::new(),
         });
         let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let progress = Arc::new(TeardownProgress::default());
+        if let Some(st) = initial_exit {
+            progress.record_exit(st);
+        }
         let cmd_t = Arc::clone(&cmd);
         let done_t = Arc::clone(&done);
+        let progress_t = Arc::clone(&progress);
         let join = starter(
             format!("intuitor-life-{child_pid}"),
             Box::new(move || {
@@ -146,6 +192,7 @@ impl LifecycleHandle {
                     state_tx,
                     on_natural_exit,
                     cmd_t,
+                    progress_t,
                 );
             }),
         )?;
@@ -153,6 +200,7 @@ impl LifecycleHandle {
             cmd,
             join: Mutex::new(Some(join)),
             done,
+            progress,
         })
     }
 
@@ -173,6 +221,15 @@ impl LifecycleHandle {
             self.cmd.wake.notify_all();
         }
         rx
+    }
+
+    /// Returns a fallback [`LifecycleTeardownOutcome`] populated from live
+    /// observed teardown progress when `reply` was not received by deadline.
+    #[must_use]
+    pub(super) fn observed_teardown_fallback(
+        &self,
+    ) -> LifecycleTeardownOutcome {
+        self.progress.snapshot_fallback()
     }
 
     /// Returns the completion signal pair for unified unresolved-teardown
@@ -210,35 +267,6 @@ impl LifecycleHandle {
             let _ = handle.join();
         }
         finished
-    }
-}
-
-/// Retains a single [`SessionSlotPermit`] charged to
-/// [`SlotBucket::UnresolvedTeardown`] until EVERY completion signal in `waits`
-/// finishes, or drops it immediately when `waits` is empty.
-pub(super) fn reclaim_permit_after_signals(
-    mut permit: SessionSlotPermit,
-    waits: Vec<Arc<(Mutex<bool>, Condvar)>>,
-) {
-    if waits.is_empty() {
-        drop(permit);
-        return;
-    }
-    permit.transition(SlotBucket::UnresolvedTeardown);
-    let holder = Arc::new(Mutex::new(Some(permit)));
-    let holder_t = Arc::clone(&holder);
-    let waits_for_thread = waits.clone();
-    let spawned = thread::Builder::new()
-        .name("intuitor-reclaim".to_string())
-        .spawn(move || {
-            let _held = holder_t.lock().ok().and_then(|mut g| g.take());
-            wait_all_done_signals(waits_for_thread);
-        });
-    if spawned.is_err() {
-        // Without a separate waiter thread, wait on the calling thread so the
-        // permit stays charged through completion and is released truthfully.
-        let _held = holder.lock().ok().and_then(|mut g| g.take());
-        wait_all_done_signals(waits);
     }
 }
 
@@ -285,6 +313,7 @@ pub fn run_handoff_failure_cleanup(
             &*supervisor,
             SignalKind::SigTerm,
             deadline,
+            None,
         );
         if !outcome.reaped && !outcome.ownership_lost {
             permit.transition(SlotBucket::UnresolvedTeardown);
@@ -300,14 +329,8 @@ pub fn run_handoff_failure_cleanup(
     if outcome_opt.is_none() {
         outcome_opt = rx.try_recv().ok();
     }
-    let outcome = outcome_opt.unwrap_or(LifecycleTeardownOutcome {
-        exit_status: initial_exit,
-        forced_kill: false,
-        reaped: false,
-        ownership_lost: false,
-        group_clearance: GroupClearance::Unknown,
-        child_reap_timed_out: true,
-    });
+    let outcome =
+        outcome_opt.unwrap_or_else(|| handle.observed_teardown_fallback());
     let waits = if joined {
         Vec::new()
     } else {
@@ -317,46 +340,7 @@ pub fn run_handoff_failure_cleanup(
     outcome
 }
 
-/// Continues exclusive reaping on the calling thread until `waitpid` reaps
-/// `child_pid` or `ECHILD` invalidates ownership.
-pub(super) fn finish_reap_loop_inline(
-    child_pid: u32,
-    mut pgid: Option<u32>,
-    supervisor: &dyn ProcessSupervisor,
-) {
-    loop {
-        if let Some(active_pgid) = pgid {
-            let _ = supervisor.signal_group(active_pgid, SignalKind::SigKill);
-        } else {
-            let _ = supervisor.signal_child(child_pid, SignalKind::SigKill);
-        }
-        match supervisor.try_reap(child_pid) {
-            ReapProbe::StillRunning => {
-                thread::sleep(Duration::from_millis(50));
-            },
-            ReapProbe::Reaped(_) | ReapProbe::OwnershipLost => {
-                let _ = pgid.take();
-                break;
-            },
-        }
-    }
-}
-
-/// Waits for every completion signal in `waits` on the calling thread.
-pub(super) fn wait_all_done_signals(waits: Vec<Arc<(Mutex<bool>, Condvar)>>) {
-    for sig in waits {
-        let (lock, cvar) = &*sig;
-        if let Ok(mut done) = lock.lock() {
-            while !*done {
-                let Ok(next) = cvar.wait(done) else {
-                    break;
-                };
-                done = next;
-            }
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_lifecycle_owner(
     child_pid: u32,
     mut pgid: Option<u32>,
@@ -365,6 +349,7 @@ fn run_lifecycle_owner(
     state_tx: watch::Sender<ChildLifecycleState>,
     on_natural_exit: Option<Arc<dyn Fn() + Send + Sync>>,
     cmd_ch: Arc<CommandChannel>,
+    progress: Arc<TeardownProgress>,
 ) {
     let mut alive = exit_status.is_none();
     let mut ownership_lost = false;
@@ -379,6 +364,7 @@ fn run_lifecycle_owner(
                 WaitProbe::Exited(status) => {
                     alive = false;
                     exit_status = Some(status);
+                    progress.record_exit(status);
                     let _ = state_tx.send(ChildLifecycleState {
                         alive: false,
                         exit_status,
@@ -395,6 +381,7 @@ fn run_lifecycle_owner(
                     alive = false;
                     ownership_lost = true;
                     pgid = None;
+                    progress.ownership_lost.store(true, Ordering::Release);
                     let _ = state_tx.send(ChildLifecycleState {
                         alive: false,
                         exit_status,
@@ -429,6 +416,7 @@ fn run_lifecycle_owner(
         &*supervisor,
         close_cmd.signal,
         close_cmd.deadline,
+        Some(&progress),
     );
     let _ = state_tx.send(ChildLifecycleState {
         alive,
@@ -461,244 +449,120 @@ fn run_lifecycle_owner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_bounded_teardown_inline(
-    child_pid: u32,
-    pgid: &mut Option<u32>,
-    alive: &mut bool,
-    exit_status: &mut Option<ChildExitStatus>,
-    ownership_lost: &mut bool,
-    supervisor: &dyn ProcessSupervisor,
-    signal: SignalKind,
-    deadline: Instant,
-) -> LifecycleTeardownOutcome {
-    execute_bounded_teardown(
-        child_pid,
-        pgid,
-        alive,
-        exit_status,
-        ownership_lost,
-        supervisor,
-        signal,
-        deadline,
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::platform::GroupState;
 
-#[allow(clippy::too_many_arguments)]
-fn execute_bounded_teardown(
-    child_pid: u32,
-    pgid: &mut Option<u32>,
-    alive: &mut bool,
-    exit_status: &mut Option<ChildExitStatus>,
-    ownership_lost: &mut bool,
-    supervisor: &dyn ProcessSupervisor,
-    signal: SignalKind,
-    deadline: Instant,
-) -> LifecycleTeardownOutcome {
-    let mut forced_kill = false;
-    let mut reaped = false;
+    struct LateReplySupervisor {
+        reap_entered: Arc<(Mutex<bool>, Condvar)>,
+        reap_release: Arc<(Mutex<bool>, Condvar)>,
+    }
 
-    // Refresh direct-child status before deciding whether to signal.
-    refresh_exit_no_reap(
-        child_pid,
-        pgid,
-        alive,
-        exit_status,
-        ownership_lost,
-        supervisor,
-    );
+    impl ProcessSupervisor for LateReplySupervisor {
+        fn probe_exit_no_reap(&self, _pid: u32) -> WaitProbe {
+            WaitProbe::Exited(ChildExitStatus {
+                code: Some(0),
+                signal: None,
+            })
+        }
+        fn try_reap(&self, _pid: u32) -> ReapProbe {
+            {
+                let mut g = self.reap_entered.0.lock().unwrap();
+                *g = true;
+                self.reap_entered.1.notify_all();
+            }
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = self.reap_release.0.lock().unwrap();
+            while !*g {
+                let rem = dl.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for reap_release");
+                let (next, _) =
+                    self.reap_release.1.wait_timeout(g, rem).unwrap();
+                g = next;
+            }
+            ReapProbe::Reaped(ChildExitStatus {
+                code: Some(0),
+                signal: None,
+            })
+        }
+        fn signal_group(&self, _pgid: u32, _s: SignalKind) -> Result<(), i32> {
+            Ok(())
+        }
+        fn inspect_group(&self, _: u32, _: u32, _: bool) -> GroupState {
+            GroupState::Unknown("simulated unknown group".to_string())
+        }
+    }
 
-    let mut group_state = match *pgid {
-        Some(g) if !*ownership_lost => {
-            supervisor.inspect_group(g, child_pid, !*alive)
-        },
-        _ => GroupState::Empty,
-    };
-
-    // Signal while `pgid` is still pinned if leader is alive OR group is not
-    // positively confirmed empty.
-    if let Some(active_pgid) = *pgid
-        && !*ownership_lost
-        && (*alive || !matches!(group_state, GroupState::Empty))
+    #[test]
+    fn late_lifecycle_reply_preserves_observed_forced_kill_and_reap_progress()
     {
-        let now = Instant::now();
-        let rem = deadline.saturating_duration_since(now);
-        let grace = (rem / 2).min(MAX_GRACE_DURATION);
-        let grace_deadline = now + grace;
-
-        let initial_sig_res = supervisor.signal_group(active_pgid, signal);
-        if signal == SignalKind::SigKill && initial_sig_res.is_ok() {
-            forced_kill = true;
-        }
-
-        // Wait within grace for BOTH direct child exit AND GroupState::Empty.
-        while Instant::now() < grace_deadline {
-            refresh_exit_no_reap(
-                child_pid,
-                pgid,
-                alive,
-                exit_status,
-                ownership_lost,
-                supervisor,
-            );
-            if *ownership_lost || pgid.is_none() {
-                break;
-            }
-            group_state =
-                supervisor.inspect_group(active_pgid, child_pid, !*alive);
-            if !*alive && matches!(group_state, GroupState::Empty) {
-                break;
-            }
-            thread::sleep(TEARDOWN_POLL_INTERVAL.min(
-                grace_deadline.saturating_duration_since(Instant::now()),
-            ));
-        }
-
-        // Escalate to SIGKILL if still alive, Occupied, or Unknown.
-        if let Some(active_pgid) = *pgid
-            && !*ownership_lost
-        {
-            refresh_exit_no_reap(
-                child_pid,
-                pgid,
-                alive,
-                exit_status,
-                ownership_lost,
-                supervisor,
-            );
-            if !*ownership_lost {
-                group_state =
-                    supervisor.inspect_group(active_pgid, child_pid, !*alive);
-                if *alive || !matches!(group_state, GroupState::Empty) {
-                    if supervisor
-                        .signal_group(active_pgid, SignalKind::SigKill)
-                        .is_ok()
-                    {
-                        forced_kill = true;
-                    }
-                    while Instant::now() < deadline {
-                        refresh_exit_no_reap(
-                            child_pid,
-                            pgid,
-                            alive,
-                            exit_status,
-                            ownership_lost,
-                            supervisor,
-                        );
-                        if *ownership_lost || pgid.is_none() {
-                            break;
-                        }
-                        group_state = supervisor.inspect_group(
-                            active_pgid,
-                            child_pid,
-                            !*alive,
-                        );
-                        if !*alive && matches!(group_state, GroupState::Empty)
-                        {
-                            break;
-                        }
-                        thread::sleep(TEARDOWN_POLL_INTERVAL.min(
-                            deadline.saturating_duration_since(Instant::now()),
-                        ));
-                    }
-                }
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                let mut g = self.0.0.lock().unwrap();
+                *g = true;
+                self.0.1.notify_all();
             }
         }
-    }
+        let _guard = GateGuard(Arc::clone(&release));
+        let sup = Arc::new(LateReplySupervisor {
+            reap_entered: Arc::clone(&entered),
+            reap_release: Arc::clone(&release),
+        });
+        let (tx, _rx) = watch::channel(ChildLifecycleState {
+            alive: false,
+            exit_status: Some(ChildExitStatus {
+                code: Some(0),
+                signal: None,
+            }),
+            ownership_lost: false,
+        });
+        let handle = LifecycleHandle::try_spawn(
+            999,
+            Some(999),
+            Some(ChildExitStatus {
+                code: Some(0),
+                signal: None,
+            }),
+            sup,
+            tx,
+            None,
+        )
+        .expect("spawn lifecycle");
 
-    // If no verified owned group exists (e.g., cancelled before setsid) but
-    // the direct child is still live, terminate ONLY the direct child PID
-    // without ever signaling an unverified process group.
-    if pgid.is_none()
-        && !*ownership_lost
-        && *alive
-        && supervisor
-            .signal_child(child_pid, SignalKind::SigKill)
-            .is_ok()
-    {
-        forced_kill = true;
-    }
-
-    // Record final group clearance BEFORE waitpid invalidates `pgid`.
-    let group_clearance = if *ownership_lost {
-        GroupClearance::Unknown
-    } else if let Some(active_pgid) = *pgid {
-        let final_state =
-            supervisor.inspect_group(active_pgid, child_pid, !*alive);
-        match final_state {
-            GroupState::Empty => GroupClearance::Cleared,
-            GroupState::Occupied => GroupClearance::OccupiedAtDeadline,
-            GroupState::Unknown(_) => GroupClearance::Unknown,
+        let reply_rx = handle.request_teardown(
+            SignalKind::SigTerm,
+            Instant::now() + Duration::from_millis(20),
+        );
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut g = entered.0.lock().unwrap();
+        while !*g {
+            let rem = dl.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "lifecycle never reached try_reap");
+            let (next, _) = entered.1.wait_timeout(g, rem).unwrap();
+            g = next;
         }
-    } else {
-        // No group was ever established (e.g., pre-setsid death).
-        GroupClearance::Cleared
-    };
+        drop(g);
+        // Reply is blocked inside `try_reap` past deadline: fallback MUST still
+        // preserve `forced_kill == true` and observed `exit_status == Some(0)`.
+        assert!(reply_rx.try_recv().is_err());
+        let mid = handle.observed_teardown_fallback();
+        assert!(mid.forced_kill);
+        assert!(!mid.reaped);
+        assert!(mid.child_reap_timed_out);
+        assert_eq!(
+            mid.exit_status.and_then(ChildExitStatus::as_numeric),
+            Some(0)
+        );
 
-    // Reap direct child via waitpid; immediately invalidate `pgid` on reap or
-    // ECHILD so no delayed signal can ever target a recycled PGID.
-    if !*ownership_lost {
-        loop {
-            match supervisor.try_reap(child_pid) {
-                ReapProbe::Reaped(status) => {
-                    *alive = false;
-                    if exit_status.is_none() {
-                        *exit_status = Some(status);
-                    }
-                    reaped = true;
-                    *pgid = None;
-                    break;
-                },
-                ReapProbe::OwnershipLost => {
-                    *alive = false;
-                    *ownership_lost = true;
-                    reaped = false;
-                    *pgid = None;
-                    break;
-                },
-                ReapProbe::StillRunning => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    thread::sleep(TEARDOWN_POLL_INTERVAL.min(
-                        deadline.saturating_duration_since(Instant::now()),
-                    ));
-                },
-            }
-        }
-    }
-
-    LifecycleTeardownOutcome {
-        exit_status: *exit_status,
-        forced_kill,
-        reaped,
-        ownership_lost: *ownership_lost,
-        group_clearance,
-        child_reap_timed_out: !reaped && !*ownership_lost,
-    }
-}
-
-fn refresh_exit_no_reap(
-    child_pid: u32,
-    pgid: &mut Option<u32>,
-    alive: &mut bool,
-    exit_status: &mut Option<ChildExitStatus>,
-    ownership_lost: &mut bool,
-    supervisor: &dyn ProcessSupervisor,
-) {
-    if !*alive || *ownership_lost {
-        return;
-    }
-    match supervisor.probe_exit_no_reap(child_pid) {
-        WaitProbe::Running | WaitProbe::Error(_) => {},
-        WaitProbe::Exited(status) => {
-            *alive = false;
-            *exit_status = Some(status);
-        },
-        WaitProbe::OwnershipLost => {
-            *alive = false;
-            *ownership_lost = true;
-            *pgid = None;
-        },
+        drop(_guard);
+        assert!(handle.join_until(Instant::now() + Duration::from_secs(5)));
+        let fin = reply_rx.try_recv().expect("reply after release");
+        assert!(fin.forced_kill);
+        assert!(fin.reaped);
+        assert!(handle.observed_teardown_fallback().reaped);
     }
 }

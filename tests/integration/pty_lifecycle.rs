@@ -145,9 +145,51 @@ async fn leader_first_exit_wakes_wait_and_close_escalates_in_group_survivor() {
 
 #[tokio::test]
 async fn sigterm_trapping_live_child_forcibly_killed_within_500ms_deadline() {
+    struct LiveProbeSupervisor {
+        inner: intuitor::pty::platform::unix::UnixProcessSupervisor,
+        observed_live: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl ProcessSupervisor for LiveProbeSupervisor {
+        fn probe_exit_no_reap(&self, pid: u32) -> WaitProbe {
+            let probe = self.inner.probe_exit_no_reap(pid);
+            if matches!(probe, WaitProbe::Running) {
+                let mut g = self.observed_live.0.lock().unwrap();
+                *g = true;
+                self.observed_live.1.notify_all();
+            }
+            probe
+        }
+        fn try_reap(&self, pid: u32) -> ReapProbe {
+            self.inner.try_reap(pid)
+        }
+        fn signal_group(
+            &self,
+            pgid: u32,
+            signal: SignalKind,
+        ) -> Result<(), i32> {
+            self.inner.signal_group(pgid, signal)
+        }
+        fn inspect_group(
+            &self,
+            pgid: u32,
+            leader_pid: u32,
+            leader_exited: bool,
+        ) -> GroupState {
+            self.inner.inspect_group(pgid, leader_pid, leader_exited)
+        }
+    }
+
     let tmp = TempDir::new().expect("tempdir");
-    let mgr = SessionManager::from_configuration(&build_config(&tmp, &[]))
-        .expect("manager");
+    let observed_live =
+        Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let mgr = SessionManager::with_supervisor(
+        &build_config(&tmp, &[]),
+        Arc::new(LiveProbeSupervisor {
+            inner: intuitor::pty::platform::unix::UnixProcessSupervisor,
+            observed_live: Arc::clone(&observed_live),
+        }),
+    )
+    .expect("manager");
     let s = mgr
         .spawn_session(SpawnRequest {
             command: "/bin/sh".to_string(),
@@ -180,8 +222,21 @@ async fn sigterm_trapping_live_child_forcibly_killed_within_500ms_deadline() {
         .expect("wait armed");
     assert!(w.matched);
 
-    // Let exit observation run while child is alive and silent.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait causally for the lifecycle observer to confirm `probe_exit_no_reap`
+    // observed the live child before closing.
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut g = observed_live.0.lock().unwrap();
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "lifecycle observer never probed live");
+            let (next, _) = observed_live.1.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+    })
+    .await
+    .expect("join observed_live");
+
     let start = Instant::now();
     let close = mgr
         .close_session(s.session_id, SignalKind::SigTerm, Some(500))
@@ -293,27 +348,57 @@ async fn saturated_reader_channel_unblocks_immediately_on_close() {
     )
     .expect("spawn reader");
 
-    // Flood the PTY slave from a background writer so the real reader thread
-    // fills all 4 mailbox slots AND blocks inside send_pty_chunk on chunk 5.
+    // Flood the PTY slave from a background writer (using non-blocking
+    // writes + stop flag so teardown never stalls on a blocked slave write)
+    // until all 4 mailbox slots saturate. Exact blocked `send_pty_chunk`
+    // wakeup is pinned deterministically in `worker::tests`.
     let slave_fd = pty.slave_fd;
-    let writer = std::thread::spawn(move || {
-        use std::os::fd::AsRawFd;
-        let payload = vec![b'X'; 4096];
-        for _ in 0..32 {
-            let rc = unsafe {
-                libc::write(
-                    slave_fd.as_raw_fd(),
-                    payload.as_ptr().cast(),
-                    payload.len(),
-                )
-            };
-            if rc <= 0 {
-                break;
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop_writer);
+    let writer = intuitor::pty::worker::TimedThread::spawn(
+        "test-sat-writer".to_string(),
+        move || {
+            use std::os::fd::AsRawFd;
+            let fd = slave_fd.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(
+                        fd,
+                        libc::F_SETFL,
+                        flags | libc::O_NONBLOCK,
+                    );
+                }
             }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        drop(slave_fd);
-    });
+            let payload = vec![b'X'; 4096];
+            while !stop_w.load(Ordering::Acquire) {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&raw mut pfd, 1, 20) };
+                if prc <= 0 {
+                    continue;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                    break;
+                }
+                let rc = unsafe {
+                    libc::write(fd, payload.as_ptr().cast(), payload.len())
+                };
+                if rc <= 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if matches!(err, Some(libc::EAGAIN | libc::EINTR)) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            drop(slave_fd);
+        },
+    )
+    .expect("spawn writer");
 
     let sat_deadline = Instant::now() + Duration::from_secs(2);
     while mailbox.queued_chunk_count() < 4 && Instant::now() < sat_deadline {
@@ -324,10 +409,8 @@ async fn saturated_reader_channel_unblocks_immediately_on_close() {
         4,
         "reader must saturate bounded mailbox"
     );
-    // Give the reader one short beat to enter the blocking send_pty_chunk wait.
-    tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // Trigger teardown cancellation: blocked send_pty_chunk MUST unblock now.
+    // Trigger teardown cancellation: saturated reader MUST unblock promptly.
     let start = Instant::now();
     cancel.trigger();
     mailbox.cancel_pty_input();
@@ -336,9 +419,13 @@ async fn saturated_reader_channel_unblocks_immediately_on_close() {
         "saturated reader must join promptly upon cancel_pty_input"
     );
     assert!(start.elapsed() < Duration::from_millis(300));
+    stop_writer.store(true, Ordering::Release);
     drop(pty.master_fd);
     drop(pty.writer_fd);
-    let _ = writer.join();
+    assert!(
+        writer.join_until(Instant::now() + Duration::from_secs(2)),
+        "bounded writer helper must exit cleanly after master close"
+    );
 }
 
 #[tokio::test]
@@ -499,15 +586,24 @@ os._exit(0)
         })
         .await
         .expect("spawn");
-    let _ = mgr
+    let exited = mgr
         .wait_for(s.session_id, WaitCondition::Exit, 3_000, None)
-        .await;
+        .await
+        .expect("wait leader exit");
+    assert!(exited.matched, "leader must exit before close_session");
     let close = mgr
         .close_session(s.session_id, SignalKind::SigTerm, Some(300))
         .await
         .expect("close");
-    assert!(close.forced_kill);
-    assert!(close.reaped);
+    let kills = sup.sigkill_count.load(Ordering::Acquire);
+    assert!(
+        close.forced_kill,
+        "expected forced_kill=true, close={close:?}, sigkill_count={kills}"
+    );
+    assert!(
+        close.reaped,
+        "expected reaped=true, close={close:?}, sigkill_count={kills}"
+    );
     assert_eq!(close.group_clearance, GroupClearance::Unknown);
     assert!(close.teardown_timed_out);
     assert!(
@@ -515,8 +611,16 @@ os._exit(0)
             .timed_out_components
             .contains(&"group_clearance".to_string())
     );
-    assert!(sup.sigkill_count.load(Ordering::Acquire) >= 1);
-    assert_eq!(mgr.slot_counts().total(), 0);
+    assert!(kills >= 1);
+    let slot_deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.slot_counts().total() != 0 && Instant::now() < slot_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        mgr.slot_counts().total(),
+        0,
+        "slot count must return to 0 once teardown helpers finish; close={close:?}"
+    );
 }
 
 #[tokio::test]

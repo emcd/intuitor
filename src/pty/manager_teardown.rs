@@ -9,9 +9,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::lifecycle::{
-    ChildLifecycleState, LifecycleHandle, LifecycleTeardownOutcome,
-    execute_bounded_teardown_inline, finish_reap_loop_inline,
-    wait_all_done_signals,
+    ChildLifecycleState, LifecycleHandle, execute_bounded_teardown_inline,
+    finish_reap_loop_inline, wait_all_done_signals,
 };
 use super::manager::{SessionEntry, SessionRegistry};
 use super::platform::{
@@ -194,14 +193,8 @@ pub(super) fn close_session_blocking(
         .as_ref()
         .is_none_or(|t| t.wait_idle_until(deadline));
 
-    let life_outcome = life_outcome_opt.unwrap_or(LifecycleTeardownOutcome {
-        exit_status: entry.lifecycle_rx.borrow().exit_status,
-        forced_kill: false,
-        reaped: false,
-        ownership_lost: entry.lifecycle_rx.borrow().ownership_lost,
-        group_clearance: GroupClearance::Unknown,
-        child_reap_timed_out: true,
-    });
+    let life_outcome = life_outcome_opt
+        .unwrap_or_else(|| entry.lifecycle.observed_teardown_fallback());
 
     let mut timed_out_components = Vec::new();
     if life_outcome.child_reap_timed_out {
@@ -517,5 +510,176 @@ fn finalize_inline_child_and_helpers(
             helper_waits: waits,
             work_tracker,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::platform::{GroupState, ReapProbe, WaitProbe};
+    use crate::pty::slots::SessionSlotAccounting;
+
+    fn wait_gate_bounded(gate: &(Mutex<bool>, Condvar), label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut g = gate.0.lock().unwrap();
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for gate: {label}");
+            let (next, _) = gate.1.wait_timeout(g, rem).unwrap();
+            g = next;
+        }
+    }
+
+    fn signal_gate(gate: &(Mutex<bool>, Condvar)) {
+        let mut g = gate.0.lock().unwrap();
+        *g = true;
+        gate.1.notify_all();
+    }
+
+    struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            signal_gate(&self.0);
+        }
+    }
+
+    struct GatedReapSup {
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        reaped: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ProcessSupervisor for GatedReapSup {
+        fn probe_exit_no_reap(&self, _pid: u32) -> WaitProbe {
+            WaitProbe::Running
+        }
+        fn try_reap(&self, _pid: u32) -> ReapProbe {
+            signal_gate(&self.entered);
+            if !*self.release.0.lock().unwrap() {
+                return ReapProbe::StillRunning;
+            }
+            signal_gate(&self.reaped);
+            ReapProbe::Reaped(ChildExitStatus {
+                code: Some(0),
+                signal: None,
+            })
+        }
+        fn signal_group(
+            &self,
+            _pgid: u32,
+            _signal: SignalKind,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+        fn inspect_group(
+            &self,
+            _pgid: u32,
+            _leader_pid: u32,
+            _leader_exited: bool,
+        ) -> GroupState {
+            GroupState::Empty
+        }
+    }
+
+    #[test]
+    fn deferred_cleanup_holds_single_permit_across_both_completion_orders() {
+        let pool = SessionSlotAccounting::new(1);
+
+        // Order A: reap finishes first while helper signal and work_tracker
+        // remain live; permit stays charged until EVERY outstanding item ends.
+        {
+            let mut permit =
+                pool.try_reserve_spawn().expect("acquire order A");
+            permit.transition(SlotBucket::UnresolvedTeardown);
+            let reap_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let reap_release = Arc::new((Mutex::new(false), Condvar::new()));
+            let _g_reap = GateGuard(Arc::clone(&reap_release));
+            let reap_done = Arc::new((Mutex::new(false), Condvar::new()));
+            let helper_sig = Arc::new((Mutex::new(false), Condvar::new()));
+            let _g_helper = GateGuard(Arc::clone(&helper_sig));
+            let tracker = LiveWorkTracker::new();
+            let wait_idle_entered =
+                Arc::new((Mutex::new(false), Condvar::new()));
+            let wait_idle_hook = Arc::clone(&wait_idle_entered);
+            tracker.set_wait_idle_hook(Arc::new(move || {
+                signal_gate(&wait_idle_hook);
+            }));
+            let work_guard = tracker.track();
+
+            let sup = Arc::new(GatedReapSup {
+                entered: Arc::clone(&reap_entered),
+                release: Arc::clone(&reap_release),
+                reaped: Arc::clone(&reap_done),
+            });
+            let cleanup = DeferredCleanup {
+                permit,
+                unreaped_child: Some(UnreapedChild {
+                    pid: 42,
+                    pgid: Some(42),
+                    supervisor: sup,
+                }),
+                helper_waits: vec![Arc::clone(&helper_sig)],
+                work_tracker: Some(Arc::clone(&tracker)),
+            };
+            let t = std::thread::spawn(move || cleanup.finish());
+
+            wait_gate_bounded(&reap_entered, "order A reap_entered");
+            assert_eq!(pool.counts().unresolved_teardown_count, 1);
+
+            signal_gate(&reap_release);
+            wait_gate_bounded(&reap_done, "order A reap_done");
+            assert_eq!(pool.counts().unresolved_teardown_count, 1);
+
+            signal_gate(&helper_sig);
+            wait_gate_bounded(&wait_idle_entered, "order A wait_idle_entered");
+            assert_eq!(pool.counts().unresolved_teardown_count, 1);
+
+            drop(work_guard);
+            t.join().expect("order A finish");
+            assert_eq!(pool.counts().total(), 0);
+        }
+
+        // Order B: helper signal and work_tracker finish first while child
+        // reap is still gated; permit stays charged until reap completes.
+        {
+            let mut permit =
+                pool.try_reserve_spawn().expect("acquire order B");
+            permit.transition(SlotBucket::UnresolvedTeardown);
+            let reap_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let reap_release = Arc::new((Mutex::new(false), Condvar::new()));
+            let _g_reap = GateGuard(Arc::clone(&reap_release));
+            let reap_done = Arc::new((Mutex::new(false), Condvar::new()));
+            let helper_sig = Arc::new((Mutex::new(false), Condvar::new()));
+            let _g_helper = GateGuard(Arc::clone(&helper_sig));
+            let tracker = LiveWorkTracker::new();
+            let work_guard = tracker.track();
+
+            let sup = Arc::new(GatedReapSup {
+                entered: Arc::clone(&reap_entered),
+                release: Arc::clone(&reap_release),
+                reaped: Arc::clone(&reap_done),
+            });
+            let cleanup = DeferredCleanup {
+                permit,
+                unreaped_child: Some(UnreapedChild {
+                    pid: 43,
+                    pgid: Some(43),
+                    supervisor: sup,
+                }),
+                helper_waits: vec![Arc::clone(&helper_sig)],
+                work_tracker: Some(Arc::clone(&tracker)),
+            };
+            let t = std::thread::spawn(move || cleanup.finish());
+
+            wait_gate_bounded(&reap_entered, "order B reap_entered");
+            signal_gate(&helper_sig);
+            drop(work_guard);
+            assert_eq!(pool.counts().unresolved_teardown_count, 1);
+
+            signal_gate(&reap_release);
+            wait_gate_bounded(&reap_done, "order B reap_done");
+            t.join().expect("order B finish");
+            assert_eq!(pool.counts().total(), 0);
+        }
     }
 }

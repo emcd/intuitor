@@ -170,10 +170,20 @@ impl<T> CancellableQueue<T> {
 /// active count never transiently drops to zero while any transitive
 /// descendant helper remains active, and dropping completed guards avoids
 /// unbounded memory growth over long-lived sessions.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LiveWorkTracker {
     active: Mutex<usize>,
     idle: Condvar,
+    #[cfg(test)]
+    on_wait_idle_entry: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for LiveWorkTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveWorkTracker")
+            .field("active", &self.active_count())
+            .finish()
+    }
 }
 
 /// RAII token decrementing [`LiveWorkTracker`] upon completion and waking
@@ -188,6 +198,16 @@ impl LiveWorkTracker {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wait_idle_hook(
+        &self,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if let Ok(mut g) = self.on_wait_idle_entry.lock() {
+            *g = Some(hook);
+        }
     }
 
     /// Registers one unit of live work and returns its RAII [`LiveWorkGuard`].
@@ -232,6 +252,12 @@ impl LiveWorkTracker {
     pub fn wait_idle(&self) {
         if let Ok(mut n) = self.active.lock() {
             while *n > 0 {
+                #[cfg(test)]
+                if let Some(hook) =
+                    self.on_wait_idle_entry.lock().ok().and_then(|g| g.clone())
+                {
+                    hook();
+                }
                 match self.idle.wait(n) {
                     Ok(next) => n = next,
                     Err(_) => break,
