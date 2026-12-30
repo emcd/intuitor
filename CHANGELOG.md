@@ -7,6 +7,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added
+
+- Add native Windows support (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`) with direct ConPTY session launching, atomic non-breakaway Job Object supervision for bounded process-tree teardown, and overlapped cancellable I/O.
+- Add Windows execution confinement parity covering native PE executable resolution (`.exe`, `.com`, `.scr`), case-insensitive environment keys, NTFS case-sensitivity-aware path and regex authorization, and verbatim-prefix normalization.
+- Add Windows private screenshot cache hardening with NTFS reparse-point rejection, explicit current-user ownership binding, and protected owner-only DACLs for cache directories and artifacts.
+- Enable Windows `x86_64` and `aarch64` CI qualification and pre-built Windows release binaries alongside Linux and macOS.
+
+### Changed
+
+- Offload PTY resize operations onto blocking worker tasks so slow terminal resizes do not stall the async MCP event loop.
+- Document Windows support and build prerequisites in `README.md` and `documentation/usage.md`, and credit `so2liu/pty-mcp-server` as inspiration in `README.md`.
+
+### Fixed
+
+- Resolve `cache-directory` from `intuitor.toml` before falling back to platform cache defaults so configured cache paths take precedence consistently across operating systems.
+- Preserve observed `forced_kill`, `reaped`, and `exit_status` teardown progress when a late lifecycle worker reply arrives after the bounded close deadline.
+- Anchor `Cargo.toml` package `include` paths at the repository root and ignore `.zig-cache` so `cargo package` succeeds cleanly with a warm Zig cache.
+
 ## [0.1.1] - 2026-12-27
 
 ### Added
