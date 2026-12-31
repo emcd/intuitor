@@ -1,9 +1,10 @@
+# Upstream: Gruvbox Dark (morhetz/gruvbox; iTerm2-Color-Schemes ghostty/Gruvbox Dark)
 name = "gruvbox-dark"
 foreground = "#ebdbb2"
 background = "#282828"
 cursor = "#ebdbb2"
-selection-foreground = "#282828"
-selection-background = "#ebdbb2"
+selection-foreground = "#ebdbb2"
+selection-background = "#665c54"
 
 [palette]
 black = "#282828"

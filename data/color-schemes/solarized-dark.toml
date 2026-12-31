@@ -1,9 +1,10 @@
+# Upstream: Solarized Dark (altercation/solarized, xresources/solarized)
 name = "solarized-dark"
 foreground = "#839496"
 background = "#002b36"
 cursor = "#93a1a1"
-selection-foreground = "#002b36"
-selection-background = "#93a1a1"
+selection-foreground = "#93a1a1"
+selection-background = "#073642"
 
 [palette]
 black = "#073642"

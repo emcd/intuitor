@@ -1,3 +1,4 @@
+# Upstream: Gruvbox Light (morhetz/gruvbox; iTerm2-Color-Schemes ghostty/Gruvbox Light)
 name = "gruvbox-light"
 foreground = "#3c3836"
 background = "#fbf1c7"

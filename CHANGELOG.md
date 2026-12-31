@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Align built-in terminal color schemes (`catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `gruvbox-dark`, `solarized-dark`, `solarized-light`, `monokai`) with their authoritative upstream terminal palettes, fixing swapped `catppuccin-mocha` white/bright-white slots, bright ANSI accents, and selection colors.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
