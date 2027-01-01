@@ -190,9 +190,15 @@ Intuitor exposes 10 tools over MCP stdio (`rmcp` 3.x). All Intuitor tool names, 
 - `crop`: optional `{ "col", "row", "cols", "rows" }` cell rectangle to zoom into a focused UI region without transferring the full screen.
 - `since_frame_hash` + `skip_if_unchanged: true`: compares against the canonical full-viewport `frame_hash` (covering text, styles, effective colors, cursor, and Kitty placements). When matched in the 16-entry retained baseline ring, `dirty_rows` reports the exact changed row indices; when unchanged, image encoding and disk writes are skipped.
 
+### Practical Session Tips
+
+- **First-frame readiness:** Calling `get_snapshot` immediately after `spawn_session` can capture a blank pre-render viewport before the TUI draws its initial frame. Pass `wait_quiet_ms` on `spawn_session`, call `capture_screenshot`, or wait causally with `wait_for` (`text`, `regex`, or `change` with `return_snapshot: true`) before inspecting the screen.
+- **Clean raw-mode TUI shutdown:** `close_session` sends `SIGTERM` by default and escalates to `SIGKILL` (exit 137) after a 500 ms grace window. For raw-mode TUIs that ignore `SIGTERM` or need graceful cleanup, send the application's quit key via `send_input` followed by `wait_for(condition: "exit")` first, or pass `signal: "SIGINT"` to `close_session`.
+- **Nested daemonized processes on Unix:** On Linux and macOS, Intuitor isolates each session in its own process group (`setsid`) and escalates teardown with `killpg(-pgid, SIGKILL)`. Descendants that detach into a new session (such as a standalone `tmux` server or background relay calling `setsid`) outlive the session's process group; isolate them with a scratch socket (for example, `tmux -L <scratch>`) and clean them up in your test fixture.
+
 ### MCP Client Configuration
 
-Configure your MCP client to launch `intuitor` directly over stdio with explicit confinement boundaries tailored to your workspace:
+For wiring a single compiled TUI binary (the most common setup for TUI testing), grant that binary path explicitly via `--command-path-regex` (or place an `[[allow-commands]]` table in `$XDG_CONFIG_HOME/intuitor/intuitor.toml` and launch bare `["intuitor", "serve"]`):
 
 ```json
 {
@@ -200,6 +206,26 @@ Configure your MCP client to launch `intuitor` directly over stdio with explicit
     "intuitor": {
       "command": "intuitor",
       "args": [
+        "serve",
+        "-C", "/path/to/workspace",
+        "--cd-constraint", "/path/to/workspace",
+        "--command-path-regex", "^/path/to/workspace/target/(debug|release)/my-tui$",
+        "--allow-arguments"
+      ]
+    }
+  }
+}
+```
+
+For broader toolchains (such as `cargo` or `pytest`), combine `--command-regex` with `--clear-environment` and explicit `--inherit-envvar` entries:
+
+```json
+{
+  "mcpServers": {
+    "intuitor": {
+      "command": "intuitor",
+      "args": [
+        "serve",
         "-C", "/path/to/workspace",
         "--cd-constraint", "/path/to/workspace",
         "--command-regex", "^(cargo|pytest|sh)$",

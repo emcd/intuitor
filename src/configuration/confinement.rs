@@ -319,7 +319,12 @@ impl ConfinementPolicy {
         }
         if self.allow_grants.is_empty() {
             return Err(ConfinementError::Denied(
-                "no command allow grant configured (default-deny)".to_string(),
+                "no command allow grant configured (default-deny); grant \
+                 commands via CLI flags (--command-path-regex, \
+                 --command-regex, --allow-command, --cd-constraint, \
+                 --allow-arguments) or [[allow-commands]] entries in \
+                 intuitor.toml"
+                    .to_string(),
             ));
         }
         if request.command.is_empty() || request.command.contains('\0') {

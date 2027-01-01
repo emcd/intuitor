@@ -14,7 +14,7 @@ use harness::{StdioClient, parse_tool_error};
 #[test]
 fn stdio_discover_before_initialize_and_default_deny_enforced() {
     let tmp = TempDir::new().expect("tempdir");
-    let mut client = StdioClient::spawn(&tmp, &[]);
+    let mut client = StdioClient::spawn_with_default_log_level(&tmp, &[]);
 
     // SEP-2575 server/discover BEFORE initialize preserves native MCP camelCase.
     let discover = client.send_request(
@@ -44,6 +44,13 @@ fn stdio_discover_before_initialize_and_default_deny_enforced() {
     let denied = client.call_tool("spawn_session", json!({ "command": "sh" }));
     let err = parse_tool_error(&denied);
     assert_eq!(err["code"], json!("confinement_denied"));
+    let denied_msg = err["message"].as_str().unwrap();
+    assert!(
+        denied_msg.contains("default-deny")
+            && denied_msg.contains("--command-path-regex")
+            && denied_msg.contains("[[allow-commands]]"),
+        "expected actionable zero-grant hint, got: {denied_msg}"
+    );
 
     // Runtime unknown camelCase parameter rejected with validation_invalid_params.
     let bad = client.call_tool(
@@ -65,8 +72,14 @@ fn stdio_discover_before_initialize_and_default_deny_enforced() {
     let missing_err = parse_tool_error(&missing);
     assert_eq!(missing_err["code"], json!("session_not_found"));
 
-    let status = client.close_and_wait();
+    let (status, stderr) = client.close_and_wait_with_stderr();
     assert!(status.success(), "server must exit cleanly on stdin EOF");
+    assert!(
+        stderr.contains("default-deny confinement mode")
+            && stderr.contains("--command-path-regex")
+            && stderr.contains("intuitor.toml"),
+        "expected startup default-deny warning on stderr, got: {stderr}"
+    );
 }
 
 #[test]
@@ -223,8 +236,12 @@ fn stdio_end_to_end_capture_file_inline_and_oversized_inline_paths() {
         json!({ "session_id": session_id, "signal": "SIGKILL" }),
     );
     assert_ne!(closed["result"]["isError"], json!(true));
-    let status = client.close_and_wait();
+    let (status, stderr) = client.close_and_wait_with_stderr();
     assert!(status.success());
+    assert!(
+        !stderr.contains("default-deny confinement mode"),
+        "granted startup must not emit default-deny warning: {stderr}"
+    );
 }
 
 #[test]

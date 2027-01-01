@@ -31,19 +31,16 @@ The crate also exposes its pure-Rust capture engine (`intuitor::capture`) and co
 
 ## Usage 💡
 
-Starting `intuitor` (or `intuitor serve`) with no confinement flags launches the stdio MCP server in default-deny mode: `help` and `list_sessions` work immediately while every `spawn_session` call is refused with `confinement_denied`.
+Starting `intuitor` (or `intuitor serve`) with no confinement flags launches the stdio MCP server in default-deny mode (emitting a startup warning on `stderr`): `help` and `list_sessions` work immediately while every `spawn_session` call is refused with `confinement_denied`.
 
-Grant explicit command, argument, working-directory, and environment boundaries when launching the server for interactive TUI testing. Confinement governs only what Intuitor launches and is not an OS sandbox; any admitted interactive program executes with Intuitor's host user authority:
+Grant explicit command, argument, working-directory, and environment boundaries when launching the server for interactive TUI testing. Confinement governs only what Intuitor launches and is not an OS sandbox; any admitted interactive program executes with Intuitor's host user authority. For wiring a single compiled TUI binary:
 
 ```sh
 intuitor \
   -C /path/to/workspace \
   --cd-constraint /path/to/workspace \
-  --command-regex '^(cargo|pytest|sh)$' \
+  --command-path-regex '^/path/to/workspace/target/(debug|release)/my-tui$' \
   --allow-arguments \
-  --clear-environment \
-  --inherit-envvar PATH \
-  --inherit-envvar HOME \
   --sessions-max 8 \
   --color-scheme tokyo-night
 ```
@@ -54,6 +51,11 @@ For per-command rules, place a strict TOML policy file at your platform configur
 sessions-max = 8
 color-scheme = "tokyo-night"
 cache-files-max = 128
+
+[[allow-commands]]
+command-path-regex = "^/path/to/workspace/target/(debug|release)/my-tui$"
+allow-arguments = true
+cd-constraints = ["/path/to/workspace"]
 
 [[allow-commands]]
 command = "cargo"

@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Emit a `stderr` startup warning when Intuitor runs in default-deny confinement mode with zero allow grants, enrich the zero-grants `confinement_denied` error with actionable CLI flag and `intuitor.toml` hints, and add single-binary confinement and practical session tips to `README.md` and `documentation/usage.md`.
+
 ### Fixed
 
 - Align built-in terminal color schemes (`catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `gruvbox-dark`, `solarized-dark`, `solarized-light`, `monokai`) with their authoritative upstream terminal palettes, fixing swapped `catppuccin-mocha` white/bright-white slots, bright ANSI accents, and selection colors.

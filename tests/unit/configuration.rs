@@ -272,7 +272,16 @@ fn bare_and_deny_only_startup_succeed_and_deny_all_spawns() {
                 term: None,
             })
             .expect_err("default-deny must refuse spawn");
-        assert!(matches!(err, ConfinementError::Denied(_)));
+        let ConfinementError::Denied(msg) = err else {
+            panic!("expected ConfinementError::Denied, got {err:?}");
+        };
+        assert!(msg.contains("default-deny"), "unexpected message: {msg}");
+        assert!(
+            msg.contains("--command-path-regex")
+                && msg.contains("--cd-constraint")
+                && msg.contains("[[allow-commands]]"),
+            "zero-grant denial must include actionable grant hints: {msg}"
+        );
     }
 }
 

@@ -717,6 +717,17 @@ impl ServerHandler for IntuitorServer {
 ///
 /// Returns [`PtyError`] if session manager setup or transport serving fails.
 pub async fn serve_stdio(cfg: Configuration) -> Result<(), PtyError> {
+    if cfg.confinement.allow_grant_count() == 0 {
+        tracing::warn!(
+            "starting in default-deny confinement mode with zero command \
+             allow grants; spawn_session will refuse all commands until \
+             grants are configured via CLI flags (--command-path-regex, \
+             --command-regex, --allow-command, --cd-constraint, \
+             --allow-arguments) or [[allow-commands]] in intuitor.toml \
+             (configuration directory: '{}')",
+            cfg.configuration_directory.display(),
+        );
+    }
     let manager = Arc::new(SessionManager::from_configuration(&cfg)?);
     let server = IntuitorServer::new(Arc::clone(&manager));
     let running =

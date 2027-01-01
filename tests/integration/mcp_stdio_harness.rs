@@ -16,15 +16,31 @@ pub(super) struct StdioClient {
 
 impl StdioClient {
     pub(super) fn spawn(tmp: &TempDir, extra_args: &[&str]) -> Self {
+        Self::spawn_with_log_level(tmp, Some("debug"), extra_args)
+    }
+
+    pub(super) fn spawn_with_default_log_level(
+        tmp: &TempDir,
+        extra_args: &[&str],
+    ) -> Self {
+        Self::spawn_with_log_level(tmp, None, extra_args)
+    }
+
+    fn spawn_with_log_level(
+        tmp: &TempDir,
+        log_level: Option<&str>,
+        extra_args: &[&str],
+    ) -> Self {
         let bin = env!("CARGO_BIN_EXE_intuitor");
         let mut cmd = Command::new(bin);
         cmd.arg("--cache-directory")
             .arg(tmp.path().join("cache"))
             .arg("--configuration-directory")
-            .arg(tmp.path().join("cfg"))
-            .arg("--log-level")
-            .arg("debug")
-            .args(extra_args)
+            .arg(tmp.path().join("cfg"));
+        if let Some(level) = log_level {
+            cmd.arg("--log-level").arg(level);
+        }
+        cmd.args(extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -130,6 +146,19 @@ impl StdioClient {
     pub(super) fn close_and_wait(mut self) -> std::process::ExitStatus {
         drop(self.stdin.take());
         self.child.wait().expect("wait intuitor exit")
+    }
+
+    pub(super) fn close_and_wait_with_stderr(
+        mut self,
+    ) -> (std::process::ExitStatus, String) {
+        drop(self.stdin.take());
+        drop(self.stdout);
+        let output = self
+            .child
+            .wait_with_output()
+            .expect("wait intuitor exit and capture stderr");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status, stderr)
     }
 }
 
