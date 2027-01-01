@@ -211,14 +211,7 @@ fn contradictory_confinement_flags_rejected_at_startup() {
             "--envvar-regex",
             "^FOO$",
         ],
-        vec!["intuitor", "--allow-command", "--command-regex", "^sh$"],
-        vec![
-            "intuitor",
-            "--command-regex",
-            "^sh$",
-            "--command-path-regex",
-            "^/bin/sh$",
-        ],
+        vec!["intuitor", "--allow-command", "--command-constraint", "sh"],
         vec![
             "intuitor",
             "--inherit-envvar",
@@ -277,7 +270,7 @@ fn bare_and_deny_only_startup_succeed_and_deny_all_spawns() {
         };
         assert!(msg.contains("default-deny"), "unexpected message: {msg}");
         assert!(
-            msg.contains("--command-path-regex")
+            msg.contains("--command-constraint")
                 && msg.contains("--cd-constraint")
                 && msg.contains("[[allow-commands]]"),
             "zero-grant denial must include actionable grant hints: {msg}"
@@ -386,7 +379,7 @@ fn deny_per_token_override_and_path_alias_binding() {
              command = \"vim\"\n\
              allow-arguments = true\n\n\
              [[allow-commands]]\n\
-             command-path = '{}'\n\
+             command = '{}'\n\
              allow-arguments = true\n\n\
              [[deny-commands]]\n\
              command = \"vim\"\n\
@@ -533,7 +526,7 @@ fn omitted_cwd_under_cd_constraints_and_out_of_root_symlink_refused() {
 }
 
 #[test]
-fn explicit_command_regex_subject_and_absolute_only_baseline_path() {
+fn bare_command_subject_and_absolute_only_baseline_path() {
     let tmp = TempDir::new().expect("tempdir");
     let trusted_bin = tmp.path().join("trusted-bin");
     let untrusted = tmp.path().join("untrusted");
@@ -544,12 +537,11 @@ fn explicit_command_regex_subject_and_absolute_only_baseline_path() {
     make_executable(&trusted_cargo);
     make_executable(&evil_cargo);
 
-    // Pattern contains `/` inside negated char class `[^/]` -> still bare!
-    let toml_path = tmp.path().join("regex.toml");
+    let toml_path = tmp.path().join("bare.toml");
     fs::write(
         &toml_path,
         "[[allow-commands]]\n\
-         command-regex = \"^[^/]+$\"\n\
+         command = \"cargo\"\n\
          allow-cd = true\n\
          envvar-regex = \"^PATH$\"\n",
     )
@@ -594,7 +586,7 @@ fn explicit_command_regex_subject_and_absolute_only_baseline_path() {
     );
     assert!(!auth.env.contains_key("COLORTERM"));
 
-    // Path-bearing request MUST NOT match bare `command-regex = "^[^/]+$"`.
+    // Path-bearing request MUST NOT match bare `command = "cargo"`.
     assert!(
         cfg.confinement
             .authorize(&SpawnAuthorizationRequest {

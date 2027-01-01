@@ -84,17 +84,14 @@ fn windows_hardlink_refused_in_allow_but_denied_in_broad_deny() {
 
     let env = win_env(dir_a.to_str().unwrap(), tmp.path(), tmp.path());
 
-    // Isolated allow-only exact command-path for dir_a\tool.exe:
+    // Isolated allow-only exact path `command` for dir_a\tool.exe:
     // - exact and case-variant in verified CI dir_a succeed,
     // - different-directory hard link dir_b\alias.exe MUST be refused,
     // - same-directory different-name hard link dir_a\other.exe refused.
     let allow_toml = tmp.path().join("allow-hl.toml");
     fs::write(
         &allow_toml,
-        format!(
-            "[[allow-commands]]\ncommand-path = '{}'\n",
-            tool_a.display()
-        ),
+        format!("[[allow-commands]]\ncommand = '{}'\n", tool_a.display()),
     )
     .unwrap();
     let cfg_allow = Configuration::load_with_context(
@@ -111,18 +108,18 @@ fn windows_hardlink_refused_in_allow_but_denied_in_broad_deny() {
     ));
     assert!(
         !auth_cmd(&cfg_allow, alias_b.to_str().unwrap()),
-        "different-directory hard link must NOT bypass allow command-path"
+        "different-directory hard link must NOT bypass allow path command"
     );
     assert!(
         !auth_cmd(&cfg_allow, other_a.to_str().unwrap()),
-        "different-name hard link must NOT bypass allow command-path"
+        "different-name hard link must NOT bypass allow path command"
     );
 
     // Broad deny preserves FileId coverage against hard-link aliases.
     let deny_toml = tmp.path().join("deny-hl.toml");
     fs::write(
         &deny_toml,
-        format!("[[deny-commands]]\ncommand-path = '{}'\n", tool_a.display()),
+        format!("[[deny-commands]]\ncommand = '{}'\n", tool_a.display()),
     )
     .unwrap();
     let cfg_deny = Configuration::load_with_context(
@@ -210,24 +207,7 @@ fn windows_mixed_path_prefix_suppresses_implicit_bare_folding() {
         "mixed CS->CI PATH must suppress exact bare folding to PE B"
     );
 
-    // 2) Mixed PATH + anchored bare regex `command-regex = "^tool$"`:
-    let t_re = tmp.path().join("mixed-re.toml");
-    fs::write(&t_re, "[[allow-commands]]\ncommand-regex = '^tool$'\n")
-        .unwrap();
-    let c_re = Configuration::load_with_context(
-        &parse_opts(&["intuitor", "--config", t_re.to_str().unwrap()]),
-        &ci_dir,
-        &mixed_env,
-        true,
-    )
-    .unwrap();
-    assert!(auth_cmd(&c_re, "tool"));
-    assert!(
-        !auth_cmd(&c_re, "Tool"),
-        "mixed CS->CI PATH must suppress bare regex folding to PE B"
-    );
-
-    // 3) All-insensitive positive control (`ci_empty;ci_dir`):
+    // 2) All-insensitive positive control (`ci_empty;ci_dir`):
     let all_ci_path = format!("{};{}", ci_empty.display(), ci_dir.display());
     let all_ci_env = win_env(&all_ci_path, tmp.path(), tmp.path());
     let c_ci_exact = Configuration::load_with_context(
@@ -237,19 +217,202 @@ fn windows_mixed_path_prefix_suppresses_implicit_bare_folding() {
         true,
     )
     .unwrap();
-    let c_ci_re = Configuration::load_with_context(
-        &parse_opts(&["intuitor", "--config", t_re.to_str().unwrap()]),
-        &ci_dir,
-        &all_ci_env,
-        true,
-    )
-    .unwrap();
     assert!(
         auth_cmd(&c_ci_exact, "Tool"),
         "all-insensitive PATH allows bare exact folding"
     );
+}
+
+#[test]
+fn windows_native_junction_parent_traversal_dangling_and_root_relative() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    let outside_sub = outside.join("sub");
+    fs::create_dir_all(&repo).expect("repo");
+    fs::create_dir_all(&outside_sub).expect("outside/sub");
+
+    let repo_tool = repo.join("tool.exe");
+    let outside_tool = outside.join("tool.exe");
+    write_valid_pe(&outside_tool);
+    let env = win_env(repo.to_str().unwrap(), tmp.path(), tmp.path());
+
+    // Create an NTFS directory junction `repo\link -> outside\sub`.
+    let link = repo.join("link");
+    let mklink = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            link.to_str().unwrap(),
+            outside_sub.to_str().unwrap(),
+        ])
+        .output()
+        .expect("mklink /J");
     assert!(
-        auth_cmd(&c_ci_re, "Tool"),
-        "all-insensitive PATH allows bare regex folding"
+        mklink.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink.stderr)
+    );
+
+    // 1) Native Win32 `link\..\tool.exe` (with `repo\tool.exe` missing at
+    //    startup and `outside\tool.exe` existing!) MUST resolve to
+    //    `repo\tool.exe`, NEVER jumping to `outside\tool.exe`!
+    let cfg_link = Configuration::load_with_context(
+        &parse_opts(&[
+            "intuitor",
+            "--command-constraint",
+            r"link\..\tool.exe",
+        ]),
+        &repo,
+        &env,
+        true,
+    )
+    .expect("native Windows junction parent traversal loads");
+    assert!(
+        !auth_cmd(&cfg_link, outside_tool.to_str().unwrap()),
+        "Windows link\\..\\tool.exe must NOT authorize outside\\tool.exe"
+    );
+    write_valid_pe(&repo_tool);
+    assert!(
+        auth_cmd(&cfg_link, repo_tool.to_str().unwrap()),
+        "Windows link\\..\\tool.exe must authorize repo\\tool.exe"
+    );
+
+    // Same native parent check for `--cd-constraint link\..`.
+    let cfg_cd = Configuration::load_with_context(
+        &parse_opts(&[
+            "intuitor",
+            "--allow-command",
+            "--cd-constraint",
+            r"link\..",
+        ]),
+        &repo,
+        &env,
+        true,
+    )
+    .expect("native Windows cd junction parent loads");
+    assert!(
+        cfg_cd
+            .confinement
+            .authorize(&SpawnAuthorizationRequest {
+                command: repo_tool.to_str().unwrap(),
+                args: None,
+                cwd: Some(&repo),
+                env: None,
+                color_depth: ColorDepth::Truecolor,
+                term: None,
+            })
+            .is_ok()
+    );
+    assert!(
+        cfg_cd
+            .confinement
+            .authorize(&SpawnAuthorizationRequest {
+                command: outside_tool.to_str().unwrap(),
+                args: None,
+                cwd: Some(&outside),
+                env: None,
+                color_depth: ColorDepth::Truecolor,
+                term: None,
+            })
+            .is_err()
+    );
+
+    // 2) Root-relative Windows paths (`\dir\tool.exe`, `/dir/tool.exe`, `\dir`)
+    //    MUST fail closed at startup and runtime!
+    for bad in [r"\dir\tool.exe", "/dir/tool.exe"] {
+        assert!(
+            Configuration::load_with_context(
+                &parse_opts(&["intuitor", "--command-constraint", bad]),
+                &repo,
+                &env,
+                true,
+            )
+            .is_err(),
+            "root-relative command must fail startup: {bad}"
+        );
+    }
+    for bad_cd in [r"\dir", "/dir"] {
+        assert!(
+            Configuration::load_with_context(
+                &parse_opts(&[
+                    "intuitor",
+                    "--allow-command",
+                    "--cd-constraint",
+                    bad_cd,
+                ]),
+                &repo,
+                &env,
+                true,
+            )
+            .is_err(),
+            "root-relative --cd-constraint must fail startup: {bad_cd}"
+        );
+    }
+    let cfg_broad = Configuration::load_with_context(
+        &parse_opts(&["intuitor", "--allow-command", "--allow-cd"]),
+        &repo,
+        &env,
+        true,
+    )
+    .unwrap();
+    assert!(!auth_cmd(&cfg_broad, r"\Windows\System32\cmd.exe"));
+    assert!(
+        cfg_broad
+            .confinement
+            .authorize(&SpawnAuthorizationRequest {
+                command: repo_tool.to_str().unwrap(),
+                args: None,
+                cwd: Some(Path::new(r"\Windows")),
+                env: None,
+                color_depth: ColorDepth::Truecolor,
+                term: None,
+            })
+            .is_err()
+    );
+
+    // 3) Dangling NTFS junction at leaf and ancestor MUST fail startup!
+    let doomed = tmp.path().join("doomed");
+    fs::create_dir_all(&doomed).expect("doomed");
+    let dangling_j = repo.join("dangling_j");
+    let mk_dangling = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            dangling_j.to_str().unwrap(),
+            doomed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("mklink dangling /J");
+    assert!(mk_dangling.status.success());
+    fs::remove_dir(&doomed).expect("remove junction target");
+    for bad in [r"dangling_j\tool.exe", r".\dangling_j"] {
+        assert!(
+            Configuration::load_with_context(
+                &parse_opts(&["intuitor", "--command-constraint", bad]),
+                &repo,
+                &env,
+                true,
+            )
+            .is_err(),
+            "dangling junction must fail startup: {bad}"
+        );
+    }
+    assert!(
+        Configuration::load_with_context(
+            &parse_opts(&[
+                "intuitor",
+                "--allow-command",
+                "--cd-constraint",
+                r"dangling_j\sub",
+            ]),
+            &repo,
+            &env,
+            true,
+        )
+        .is_err(),
+        "dangling junction ancestor must fail --cd-constraint startup"
     );
 }

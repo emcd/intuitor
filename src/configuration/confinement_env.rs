@@ -9,7 +9,8 @@ use regex::{Regex, RegexBuilder};
 use super::confinement_win::{
     find_env_key, has_windows_drive_prefix,
     is_windows_device_or_reserved_path, is_windows_drive_relative,
-    normalize_canonical_path, remove_env_var, upsert_env_var,
+    is_windows_root_relative, normalize_canonical_path, remove_env_var,
+    upsert_env_var,
 };
 #[cfg(windows)]
 use super::confinement_win::{
@@ -322,6 +323,12 @@ pub fn canonicalize_existing_directory(
                 "drive-relative Windows directory path '{raw_str}' is refused"
             ));
         }
+        if is_windows_root_relative(raw_str) {
+            return Err(format!(
+                "root-relative Windows directory path '{raw_str}' without \
+                 drive or UNC prefix is refused"
+            ));
+        }
         if is_windows_device_or_reserved_path(raw_str) {
             return Err(format!(
                 "Win32 device or reserved path '{raw_str}' is refused"
@@ -497,6 +504,12 @@ pub fn resolve_path_bearing_executable(
         if is_windows_drive_relative(command) {
             return Err(format!(
                 "drive-relative Windows command path '{command}' is refused"
+            ));
+        }
+        if is_windows_root_relative(command) {
+            return Err(format!(
+                "root-relative Windows command path '{command}' without drive \
+                 or UNC prefix is refused"
             ));
         }
         if is_windows_device_or_reserved_path(command) {

@@ -1,23 +1,25 @@
 //! Startup compilation helpers for execution confinement grants and deny
 //! rules.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::ConfigurationError;
 use super::cli::ServeOptions;
 use super::confinement::{
-    AllowCommandMatcher, AllowGrant, ArgumentsPolicy, DenyArgumentsMatcher,
-    DenyCommandMatcher, DenyRule, DirectoryPolicy, EnvironmentPolicy,
+    AllowCommandMatcher, AllowGrant, ArgumentsPolicy, CommandLiteral,
+    DenyArgumentsMatcher, DenyCommandMatcher, DenyRule, DirectoryPolicy,
+    EnvironmentPolicy,
 };
 use super::confinement_env::{
-    canonicalize_existing_directory, compile_full_match_regex,
-    compile_full_match_regex_with_case, has_path_separator, path_contains_nul,
-    resolve_bare_in_baseline_path,
+    compile_full_match_regex, compile_full_match_regex_with_case,
+    has_path_separator, resolve_bare_in_baseline_path,
+};
+use super::confinement_path::{
+    ResolvedPolicyPath, resolve_startup_policy_path,
 };
 use super::confinement_win::{
-    AllowRegex, DualRegex, is_windows_device_or_reserved_path,
-    is_windows_drive_relative, normalize_canonical_path,
+    DualRegex, has_windows_drive_prefix, is_windows_device_or_reserved_path,
+    is_windows_drive_relative, is_windows_root_relative,
 };
 use super::file::{AllowCommandRule, DenyCommandRule};
 
@@ -27,18 +29,14 @@ use super::file::{AllowCommandRule, DenyCommandRule};
 /// # Errors
 ///
 /// Returns [`ConfigurationError::InvalidPolicy`] on contradictory flags,
-/// invalid regex syntax, or invalid directory constraints.
+/// invalid regex syntax, or invalid command/directory constraints.
 pub(super) fn compile_cli_grant(
     cli: &ServeOptions,
     startup_cwd: &Path,
 ) -> Result<Option<AllowGrant>, ConfigurationError> {
-    let command_count = usize::from(cli.allow_command)
-        + usize::from(cli.command_regex.is_some())
-        + usize::from(cli.command_path_regex.is_some());
-    if command_count > 1 {
+    if cli.allow_command && !cli.command_constraint.is_empty() {
         return Err(ConfigurationError::InvalidPolicy(
-            "--allow-command, --command-regex, and --command-path-regex are \
-             mutually exclusive"
+            "--allow-command and --command-constraint are mutually exclusive"
                 .to_string(),
         ));
     }
@@ -60,12 +58,17 @@ pub(super) fn compile_cli_grant(
     )?;
     let command = if cli.allow_command {
         AllowCommandMatcher::Any
-    } else if let Some(pattern) = &cli.command_regex {
-        let compiled = AllowRegex::compile("--command-regex", pattern)?;
-        AllowCommandMatcher::BareRegex(compiled)
-    } else if let Some(pattern) = &cli.command_path_regex {
-        let compiled = AllowRegex::compile("--command-path-regex", pattern)?;
-        AllowCommandMatcher::PathRegex(compiled)
+    } else if !cli.command_constraint.is_empty() {
+        let mut literals = Vec::with_capacity(cli.command_constraint.len());
+        for (idx, raw) in cli.command_constraint.iter().enumerate() {
+            let label = format!("--command-constraint[{idx}]");
+            literals.push(compile_allow_command_literal(
+                &label,
+                raw,
+                startup_cwd,
+            )?);
+        }
+        AllowCommandMatcher::ExactList(literals)
     } else {
         return Ok(None);
     };
@@ -89,32 +92,9 @@ pub(super) fn compile_allow_rule(
     startup_cwd: &Path,
 ) -> Result<AllowGrant, ConfigurationError> {
     let label = format!("allow-commands[{index}]");
-    let count = usize::from(rule.command.is_some())
-        + usize::from(rule.command_path.is_some())
-        + usize::from(rule.command_regex.is_some())
-        + usize::from(rule.command_path_regex.is_some());
-    if count != 1 {
-        return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label} must specify exactly one of command, command-path, \
-             command-regex, or command-path-regex"
-        )));
-    }
-    let command = if let Some(bare) = &rule.command {
-        validate_bare_literal(&label, bare)?;
-        AllowCommandMatcher::BareExact(bare.clone())
-    } else if let Some(raw_path) = &rule.command_path {
-        let canonical =
-            canonicalize_startup_command_path(&label, raw_path, startup_cwd)?;
-        AllowCommandMatcher::PathExact(canonical)
-    } else if let Some(pattern) = &rule.command_regex {
-        let compiled = AllowRegex::compile(&label, pattern)?;
-        AllowCommandMatcher::BareRegex(compiled)
-    } else if let Some(pattern) = &rule.command_path_regex {
-        let compiled = AllowRegex::compile(&label, pattern)?;
-        AllowCommandMatcher::PathRegex(compiled)
-    } else {
-        unreachable!("count == 1 verified above")
-    };
+    let literal =
+        compile_allow_command_literal(&label, &rule.command, startup_cwd)?;
+    let command = AllowCommandMatcher::ExactList(vec![literal]);
     let arguments = compile_arguments_policy(
         rule.allow_arguments,
         rule.arguments_regex.as_deref(),
@@ -141,7 +121,8 @@ pub(super) fn compile_allow_rule(
 }
 
 /// Compiles one `[[deny-commands]]` TOML rule, binding trusted baseline
-/// `PATH` targets for exact bare rules at startup.
+/// `PATH` targets for bare rules and deferred dual-spelling paths for
+/// path-bearing rules at startup.
 ///
 /// # Errors
 ///
@@ -153,39 +134,12 @@ pub(super) fn compile_deny_rule(
     baseline_path: Option<&str>,
 ) -> Result<DenyRule, ConfigurationError> {
     let label = format!("deny-commands[{index}]");
-    let count = usize::from(rule.command.is_some())
-        + usize::from(rule.command_path.is_some())
-        + usize::from(rule.command_regex.is_some())
-        + usize::from(rule.command_path_regex.is_some());
-    if count != 1 {
-        return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label} must specify exactly one of command, command-path, \
-             command-regex, or command-path-regex"
-        )));
-    }
-    let command = if let Some(bare) = &rule.command {
-        validate_bare_literal(&label, bare)?;
-        let startup_path_target =
-            resolve_bare_in_baseline_path(bare, baseline_path)
-                .map_err(ConfigurationError::InvalidPolicy)?
-                .map(|r| r.executable);
-        DenyCommandMatcher::BareExact {
-            literal: bare.clone(),
-            startup_path_target,
-        }
-    } else if let Some(raw_path) = &rule.command_path {
-        let canonical =
-            canonicalize_startup_command_path(&label, raw_path, startup_cwd)?;
-        DenyCommandMatcher::PathExact(canonical)
-    } else if let Some(pattern) = &rule.command_regex {
-        let compiled = DualRegex::compile(&label, pattern)?;
-        DenyCommandMatcher::BareRegex(compiled)
-    } else if let Some(pattern) = &rule.command_path_regex {
-        let compiled = DualRegex::compile(&label, pattern)?;
-        DenyCommandMatcher::PathRegex(compiled)
-    } else {
-        unreachable!("count == 1 verified above")
-    };
+    let command = compile_deny_command_literal(
+        &label,
+        &rule.command,
+        startup_cwd,
+        baseline_path,
+    )?;
     if rule.argument_regex.is_some() && rule.arguments_regex.is_some() {
         return Err(ConfigurationError::InvalidPolicy(format!(
             "{label}: argument-regex and arguments-regex are mutually \
@@ -209,10 +163,12 @@ pub(super) fn compile_deny_rule(
     };
     let mut cd_constraints = Vec::with_capacity(rule.cd_constraints.len());
     for raw in &rule.cd_constraints {
-        cd_constraints.push(
-            canonicalize_existing_directory(raw, Some(startup_cwd))
-                .map_err(ConfigurationError::InvalidPolicy)?,
-        );
+        cd_constraints.push(resolve_startup_policy_path(
+            &label,
+            raw,
+            startup_cwd,
+            true,
+        )?);
     }
     let envvar_regex = match &rule.envvar_regex {
         Some(pattern) => Some(DualRegex::compile(&label, pattern)?),
@@ -227,7 +183,53 @@ pub(super) fn compile_deny_rule(
     })
 }
 
-fn validate_bare_literal(
+fn compile_allow_command_literal(
+    label: &str,
+    raw: &str,
+    startup_cwd: &Path,
+) -> Result<CommandLiteral, ConfigurationError> {
+    validate_command_literal_common(label, raw)?;
+    if has_path_separator(raw) {
+        let resolved = resolve_startup_policy_path(
+            label,
+            Path::new(raw),
+            startup_cwd,
+            false,
+        )?;
+        Ok(CommandLiteral::Path(resolved.anchored))
+    } else {
+        Ok(CommandLiteral::Bare(raw.to_string()))
+    }
+}
+
+fn compile_deny_command_literal(
+    label: &str,
+    raw: &str,
+    startup_cwd: &Path,
+    baseline_path: Option<&str>,
+) -> Result<DenyCommandMatcher, ConfigurationError> {
+    validate_command_literal_common(label, raw)?;
+    if has_path_separator(raw) {
+        let resolved: ResolvedPolicyPath = resolve_startup_policy_path(
+            label,
+            Path::new(raw),
+            startup_cwd,
+            false,
+        )?;
+        Ok(DenyCommandMatcher::PathExact(resolved))
+    } else {
+        let startup_path_target =
+            resolve_bare_in_baseline_path(raw, baseline_path)
+                .map_err(ConfigurationError::InvalidPolicy)?
+                .map(|r| r.executable);
+        Ok(DenyCommandMatcher::BareExact {
+            literal: raw.to_string(),
+            startup_path_target,
+        })
+    }
+}
+
+fn validate_command_literal_common(
     label: &str,
     literal: &str,
 ) -> Result<(), ConfigurationError> {
@@ -236,67 +238,39 @@ fn validate_bare_literal(
             "{label}: command must be non-empty without NUL bytes"
         )));
     }
-    if has_path_separator(literal) {
+    if literal == "." || literal == ".." {
         return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label}: bare command '{literal}' must not contain path \
-             separators or drive prefixes (use command-path instead)"
+            "{label}: command '{literal}' uses directory syntax and cannot \
+             reference an executable"
         )));
     }
-    if cfg!(windows) && is_windows_device_or_reserved_path(literal) {
-        return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label}: bare command '{literal}' is a reserved Win32 device name"
-        )));
-    }
-    Ok(())
-}
-
-fn canonicalize_startup_command_path(
-    label: &str,
-    raw: &Path,
-    startup_cwd: &Path,
-) -> Result<PathBuf, ConfigurationError> {
-    if path_contains_nul(raw) {
-        return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label}: command-path must not contain NUL bytes"
-        )));
-    }
-    let raw_str = raw.to_str().ok_or_else(|| {
-        ConfigurationError::InvalidPolicy(format!(
-            "{label}: command-path must be valid UTF-8"
-        ))
-    })?;
     if cfg!(windows) {
-        if is_windows_drive_relative(raw_str) {
+        if is_windows_drive_relative(literal) {
             return Err(ConfigurationError::InvalidPolicy(format!(
-                "{label}: drive-relative Windows command-path '{raw_str}' is \
+                "{label}: drive-relative Windows command '{literal}' is \
                  refused"
             )));
         }
-        if is_windows_device_or_reserved_path(raw_str) {
+        if is_windows_root_relative(literal) {
             return Err(ConfigurationError::InvalidPolicy(format!(
-                "{label}: Win32 device or reserved command-path '{raw_str}' \
-                 is refused"
+                "{label}: root-relative Windows command '{literal}' without \
+                 drive or UNC prefix is refused"
+            )));
+        }
+        if is_windows_device_or_reserved_path(literal) {
+            return Err(ConfigurationError::InvalidPolicy(format!(
+                "{label}: Win32 device or reserved command '{literal}' is \
+                 refused"
+            )));
+        }
+        if !has_path_separator(literal) && has_windows_drive_prefix(literal) {
+            return Err(ConfigurationError::InvalidPolicy(format!(
+                "{label}: Windows command '{literal}' with drive prefix must \
+                 include a root separator"
             )));
         }
     }
-    if !has_path_separator(raw_str) {
-        return Err(ConfigurationError::InvalidPolicy(format!(
-            "{label}: command-path '{raw_str}' must contain a path separator"
-        )));
-    }
-    let joined = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        startup_cwd.join(raw)
-    };
-    let canonical = fs::canonicalize(&joined).map_err(|source| {
-        ConfigurationError::InvalidPolicy(format!(
-            "{label}: cannot canonicalize command-path '{raw_str}': {source}"
-        ))
-    })?;
-    normalize_canonical_path(canonical).map_err(|reason| {
-        ConfigurationError::InvalidPolicy(format!("{label}: {reason}"))
-    })
+    Ok(())
 }
 
 fn compile_directory_policy(
@@ -318,10 +292,9 @@ fn compile_directory_policy(
     }
     let mut roots = Vec::with_capacity(constraints.len());
     for raw in constraints {
-        roots.push(
-            canonicalize_existing_directory(raw, Some(startup_cwd))
-                .map_err(ConfigurationError::InvalidPolicy)?,
-        );
+        let resolved =
+            resolve_startup_policy_path(label, raw, startup_cwd, true)?;
+        roots.push(resolved.anchored);
     }
     Ok(DirectoryPolicy::Constrained(roots))
 }

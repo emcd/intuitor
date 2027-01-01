@@ -1,15 +1,17 @@
 //! Cross-platform unit tests for Windows confinement normalization, native PE
-//! validation, conservative allow regexes, dual exact-or-folded deny regexes,
-//! and native Windows NTFS case-sensitivity, junction, and envvar tests.
+//! validation, dual exact-or-folded deny regexes, and native Windows NTFS
+//! case-sensitivity, junction, and envvar tests.
 
 use std::fs;
 use std::path::Path;
 
 use intuitor::configuration::confinement_win::{
-    AllowRegex, DualRegex, has_native_pe_extension, has_valid_pe_header,
-    has_windows_drive_prefix, is_native_pe_executable,
+    DualRegex, WindowsFileIdMatch, deny_match_from_file_id,
+    has_embedded_windows_drive_component, has_native_pe_extension,
+    has_valid_pe_header, has_windows_drive_prefix, is_native_pe_executable,
     is_windows_absolute_path, is_windows_device_or_reserved_path,
-    is_windows_drive_relative, strip_pe_extension,
+    is_windows_drive_relative, is_windows_prefix_component,
+    is_windows_root_relative, strip_pe_extension,
     strip_windows_verbatim_for_comparison, windows_bare_deny_eq,
 };
 use tempfile::TempDir;
@@ -108,64 +110,56 @@ fn windows_native_pe_validation_rejects_scripts_and_non_pe_files() {
 }
 
 #[test]
-fn windows_allow_regex_refuses_case_sensitive_siblings_and_kelvin_sign() {
-    let exact_path =
-        AllowRegex::compile("test", r"^C:\\dir\\tool\.exe$").expect("compile");
-    // Unproven / case-sensitive directory: exact matching only.
-    assert!(exact_path.matches_windows(r"C:\dir\tool.exe", false));
-    assert!(!exact_path.matches_windows(r"C:\dir\Tool.exe", false));
-    // Verified case-insensitive directory with pure-ASCII subject folds ASCII.
-    assert!(exact_path.matches_windows(r"C:\dir\TOOL.EXE", true));
+fn windows_root_relative_and_tri_state_file_id_deny_helpers() {
+    assert!(is_windows_root_relative(r"\dir\tool.exe"));
+    assert!(is_windows_root_relative("/dir/tool.exe"));
+    assert!(is_windows_root_relative(r"\"));
+    assert!(is_windows_root_relative("/"));
+    assert!(!is_windows_root_relative(r"C:\dir\tool.exe"));
+    assert!(!is_windows_root_relative(r"\\server\share\tool.exe"));
+    assert!(!is_windows_root_relative("//server/share/tool.exe"));
+    assert!(!is_windows_root_relative(r"target\debug\tool.exe"));
 
-    // Bare command regex under unproven / case-sensitive PATH dir.
-    let bare = AllowRegex::compile("test", r"^tool\.exe$").expect("compile");
-    assert!(bare.matches_windows("tool.exe", false));
-    assert!(!bare.matches_windows("Tool.exe", false));
-    assert!(bare.matches_windows("TOOL.EXE", true));
+    // Prefix-bearing and embedded Windows drive components.
+    assert!(is_windows_prefix_component("D:tool.exe"));
+    assert!(is_windows_prefix_component("D:"));
+    assert!(is_windows_prefix_component(r"\foo"));
+    assert!(is_windows_prefix_component("/foo"));
+    assert!(!is_windows_prefix_component("tool.exe"));
+    assert!(has_embedded_windows_drive_component(r"dir\D:tool.exe"));
+    assert!(has_embedded_windows_drive_component(r"missing\D:tool.exe"));
+    assert!(has_embedded_windows_drive_component(r"dir\D:"));
+    assert!(has_embedded_windows_drive_component(r"C:\dir\D:tool.exe"));
+    assert!(has_embedded_windows_drive_component(
+        r"\\server\share\dir\D:tool.exe"
+    ));
+    assert!(has_embedded_windows_drive_component(
+        r"\\?\C:\dir\D:tool.exe"
+    ));
+    assert!(!has_embedded_windows_drive_component(r"C:\dir\tool.exe"));
+    assert!(!has_embedded_windows_drive_component(
+        r"\\?\C:\dir\tool.exe"
+    ));
+    assert!(!has_embedded_windows_drive_component(
+        r"\\server\share\tool.exe"
+    ));
+    assert!(!has_embedded_windows_drive_component(
+        r"target\debug\tool.exe"
+    ));
+    assert!(is_windows_device_or_reserved_path(r"dir\D:CON"));
 
-    // Unicode Kelvin sign U+212A MUST NEVER fold to ASCII 'k'/'K' even in a
-    // verified case-insensitive directory — in either direction, including
-    // scoped inline Unicode flags `(?u:...)` and hex/Unicode escapes!
-    let k_path =
-        AllowRegex::compile("test", r"^C:\\cidir\\k\.exe$").expect("compile");
-    assert!(k_path.matches_windows(r"C:\cidir\K.exe", true));
-    assert!(
-        !k_path.matches_windows("C:\\cidir\\\u{212A}.exe", true),
-        "Kelvin sign U+212A must never match ASCII k.exe"
-    );
-
-    for reverse_pat in [
-        "^\u{212A}[.]exe$",
-        "^(?u:\u{212A})[.]exe$",
-        r"^(?u:\x{212a})[.]exe$",
-        r"^(?u:\u{212a})[.]exe$",
-        r"^\x{212a}[.]exe$",
-    ] {
-        let rev = AllowRegex::compile("test", reverse_pat).expect("compile");
-        assert!(
-            !rev.matches_exact("K.exe"),
-            "reverse Kelvin pattern {reverse_pat} must not exact-match K.exe"
-        );
-        assert!(
-            !rev.matches_windows("K.exe", true),
-            "reverse Kelvin pattern {reverse_pat} must not fold-match ASCII K.exe"
-        );
-        assert!(
-            !rev.matches_windows("k.exe", true),
-            "reverse Kelvin pattern {reverse_pat} must not fold-match ASCII k.exe"
-        );
-        assert!(
-            rev.matches_windows("\u{212A}.exe", true),
-            "reverse Kelvin pattern {reverse_pat} still exact-matches U+212A.exe"
-        );
-    }
-
-    // Explicit inline flags (e.g., `(?-i:...)`) remain preserved without outer
-    // automatic folding overriding them.
-    let explicit_flag =
-        AllowRegex::compile("test", r"^(?-i:Tool)[.]exe$").expect("compile");
-    assert!(explicit_flag.matches_windows("Tool.exe", true));
-    assert!(!explicit_flag.matches_windows("tool.exe", true));
+    // Tri-state FileIdInfo classification on present deny targets:
+    // Indeterminate MUST fail closed (`true`) rather than collapsing to false.
+    assert!(deny_match_from_file_id(true, WindowsFileIdMatch::Different));
+    assert!(deny_match_from_file_id(false, WindowsFileIdMatch::Same));
+    assert!(deny_match_from_file_id(
+        false,
+        WindowsFileIdMatch::Indeterminate
+    ));
+    assert!(!deny_match_from_file_id(
+        false,
+        WindowsFileIdMatch::Different
+    ));
 }
 
 #[test]
@@ -446,14 +440,11 @@ mod native_windows {
 
         let env = win_env(cidir.to_str().unwrap(), tmp.path(), tmp.path());
 
-        // Isolated allow-only exact command-path for k.exe refuses U+212A.exe.
+        // Isolated allow-only exact path `command` for k.exe refuses U+212A.exe.
         let toml_exact = tmp.path().join("kelvin-exact.toml");
         fs::write(
             &toml_exact,
-            format!(
-                "[[allow-commands]]\ncommand-path = '{}'\n",
-                k_exe.display()
-            ),
+            format!("[[allow-commands]]\ncommand = '{}'\n", k_exe.display()),
         )
         .expect("write toml");
         let opts = parse_opts(&[
@@ -467,27 +458,6 @@ mod native_windows {
         assert!(
             !auth_cmd(&cfg, kelvin_exe.to_str().unwrap()),
             "allow-only exact k.exe must refuse Kelvin-sign U+212A.exe"
-        );
-
-        // Isolated allow-only command-path-regex for k.exe refuses U+212A.exe.
-        let k_norm =
-            normalize_canonical_path(fs::canonicalize(&k_exe).unwrap())
-                .unwrap();
-        let escaped = regex::escape(k_norm.to_str().unwrap());
-        let toml_re = tmp.path().join("kelvin-re.toml");
-        fs::write(
-            &toml_re,
-            format!("[[allow-commands]]\ncommand-path-regex = '{escaped}'\n"),
-        )
-        .expect("write toml");
-        let opts_re =
-            parse_opts(&["intuitor", "--config", toml_re.to_str().unwrap()]);
-        let cfg_re =
-            Configuration::load_with_context(&opts_re, &cidir, &env, true)
-                .expect("load");
-        assert!(
-            !auth_cmd(&cfg_re, kelvin_exe.to_str().unwrap()),
-            "allow-only command-path-regex k.exe must refuse U+212A.exe"
         );
 
         // Case-sensitive NTFS sibling test (must execute on Windows CI runners;
@@ -520,19 +490,11 @@ mod native_windows {
         write_valid_pe(&upper);
         let cs_env = win_env(csdir.to_str().unwrap(), tmp.path(), tmp.path());
 
-        let lower_norm =
-            normalize_canonical_path(fs::canonicalize(&lower).unwrap())
-                .unwrap();
-        let lower_esc = regex::escape(lower_norm.to_str().unwrap());
-
-        // 1) Exact command-path allow-only refuses Tool.exe.
+        // 1) Exact path `command` allow-only refuses Tool.exe.
         let t1 = tmp.path().join("cs-exact.toml");
         fs::write(
             &t1,
-            format!(
-                "[[allow-commands]]\ncommand-path = '{}'\n",
-                lower.display()
-            ),
+            format!("[[allow-commands]]\ncommand = '{}'\n", lower.display()),
         )
         .unwrap();
         let c1 = Configuration::load_with_context(
@@ -545,15 +507,9 @@ mod native_windows {
         assert!(auth_cmd(&c1, lower.to_str().unwrap()));
         assert!(!auth_cmd(&c1, upper.to_str().unwrap()));
 
-        // 2) command-path-regex allow-only refuses Tool.exe.
-        let t2 = tmp.path().join("cs-pathre.toml");
-        fs::write(
-            &t2,
-            format!(
-                "[[allow-commands]]\ncommand-path-regex = '{lower_esc}'\n"
-            ),
-        )
-        .unwrap();
+        // 2) Exact bare `command` allow-only refuses Tool.exe in CS dir.
+        let t2 = tmp.path().join("cs-bare.toml");
+        fs::write(&t2, "[[allow-commands]]\ncommand = 'tool.exe'\n").unwrap();
         let c2 = Configuration::load_with_context(
             &parse_opts(&["intuitor", "--config", t2.to_str().unwrap()]),
             &csdir,
@@ -561,21 +517,8 @@ mod native_windows {
             true,
         )
         .unwrap();
-        assert!(!auth_cmd(&c2, upper.to_str().unwrap()));
-
-        // 3) Bare command-regex allow-only refuses Tool.exe.
-        let t3 = tmp.path().join("cs-barere.toml");
-        fs::write(&t3, "[[allow-commands]]\ncommand-regex = '^tool[.]exe$'\n")
-            .unwrap();
-        let c3 = Configuration::load_with_context(
-            &parse_opts(&["intuitor", "--config", t3.to_str().unwrap()]),
-            &csdir,
-            &cs_env,
-            true,
-        )
-        .unwrap();
-        assert!(auth_cmd(&c3, "tool.exe"));
-        assert!(!auth_cmd(&c3, "Tool.exe"));
+        assert!(auth_cmd(&c2, "tool.exe"));
+        assert!(!auth_cmd(&c2, "Tool.exe"));
     }
 
     #[test]
@@ -584,29 +527,21 @@ mod native_windows {
         let bin = tmp.path().join("bin");
         fs::create_dir_all(&bin).expect("bin");
         let cmd_exe = bin.join("cmd.exe");
-        let a_exe = bin.join("A.exe");
-        let secret_exe = bin.join("SecretCMD.exe");
-        let lower_secret_exe = bin.join("secretcmd.exe");
         let safe_exe = bin.join("safe.exe");
         write_valid_pe(&cmd_exe);
-        write_valid_pe(&a_exe);
-        write_valid_pe(&secret_exe);
         write_valid_pe(&safe_exe);
-        // Note: on case-insensitive NTFS `SecretCMD.exe` and `secretcmd.exe`
-        // alias the same file, so test inline flag on distinct basenames.
-        let secret_ok = bin.join("lowersecret.exe");
-        let _ = lower_secret_exe;
-        write_valid_pe(&secret_ok);
 
         let env = win_env(bin.to_str().unwrap(), tmp.path(), tmp.path());
 
-        // Helper compiling positive `--allow-command` + one isolated deny TOML.
+        // Helper compiling positive `--allow-command --allow-envvar-assignment`
+        // + one isolated deny TOML.
         let run_case = |name: &str, toml: &str| {
             let p = tmp.path().join(format!("{name}.toml"));
             fs::write(&p, toml).unwrap();
             let opts = parse_opts(&[
                 "intuitor",
                 "--allow-command",
+                "--allow-envvar-assignment",
                 "--config",
                 p.to_str().unwrap(),
             ]);
@@ -644,91 +579,77 @@ mod native_windows {
             );
         }
 
-        // (b1) `command-regex = "^cmd$"` blocks bare CMD.
-        let cb1 = run_case(
-            "deny-b1",
-            "[[deny-commands]]\ncommand-regex = '^cmd$'\n",
+        // (b) Dual exact-or-folded `envvar-regex` on matching `command = "cmd"`:
+        // negated class `^[^a]+$` denies runtime env key "A" via exact branch!
+        let cb = run_case(
+            "deny-env-neg",
+            "[[deny-commands]]\ncommand = 'cmd'\nenvvar-regex = '^[^a]+$'\n",
         );
+        let mut env_a = BTreeMap::new();
+        env_a.insert("A".to_string(), Some("1".to_string()));
         assert!(
-            cb1.confinement
+            cb.confinement
                 .authorize(&SpawnAuthorizationRequest {
-                    command: "CMD",
+                    command: "cmd",
                     args: None,
                     cwd: None,
-                    env: None,
+                    env: Some(&env_a),
+                    color_depth: ColorDepth::Truecolor,
+                    term: None,
+                })
+                .is_err(),
+            "negated envvar-regex must deny key A via exact branch"
+        );
+        // Unrelated command `safe` with key A still succeeds (conjunction).
+        assert!(
+            cb.confinement
+                .authorize(&SpawnAuthorizationRequest {
+                    command: "safe",
+                    args: None,
+                    cwd: None,
+                    env: Some(&env_a),
+                    color_depth: ColorDepth::Truecolor,
+                    term: None,
+                })
+                .is_ok()
+        );
+
+        // (c) Inline `(?-i:...)` pattern on `envvar-regex` preserves local case
+        // sensitivity while folding the outer tail.
+        let cc = run_case(
+            "deny-env-inline",
+            "[[deny-commands]]\ncommand = 'cmd'\nenvvar-regex = '^(?-i:Secret)Key$'\n",
+        );
+        let mut env_secret_upper = BTreeMap::new();
+        env_secret_upper
+            .insert("SecretKEY".to_string(), Some("1".to_string()));
+        let mut env_secret_lower = BTreeMap::new();
+        env_secret_lower
+            .insert("secretkey".to_string(), Some("1".to_string()));
+        assert!(
+            cc.confinement
+                .authorize(&SpawnAuthorizationRequest {
+                    command: "cmd",
+                    args: None,
+                    cwd: None,
+                    env: Some(&env_secret_upper),
                     color_depth: ColorDepth::Truecolor,
                     term: None,
                 })
                 .is_err()
-        );
-
-        // (b2) `command-regex = "^cmd[.]exe$"` blocks CMD.EXE and its path.
-        let cb2 = run_case(
-            "deny-b2",
-            "[[deny-commands]]\ncommand-regex = '^cmd[.]exe$'\n",
-        );
-        for target in ["CMD.EXE", cmd_exe.to_str().unwrap()] {
-            assert!(
-                cb2.confinement
-                    .authorize(&SpawnAuthorizationRequest {
-                        command: target,
-                        args: None,
-                        cwd: None,
-                        env: None,
-                        color_depth: ColorDepth::Truecolor,
-                        term: None,
-                    })
-                    .is_err()
-            );
-        }
-
-        // (c) Negated class `^[^a]+$` denies bare "A" via exact branch!
-        let cc = run_case(
-            "deny-c",
-            "[[deny-commands]]\ncommand-regex = '^[^a]+$'\n",
         );
         assert!(
             cc.confinement
                 .authorize(&SpawnAuthorizationRequest {
-                    command: "A",
+                    command: "cmd",
                     args: None,
                     cwd: None,
-                    env: None,
-                    color_depth: ColorDepth::Truecolor,
-                    term: None,
-                })
-                .is_err()
-        );
-
-        // (d) Inline `(?-i:...)` pattern preserves local case sensitivity.
-        let cd = run_case(
-            "deny-d",
-            "[[deny-commands]]\ncommand-regex = '^(?-i:Secret)Cmd$'\n",
-        );
-        assert!(
-            cd.confinement
-                .authorize(&SpawnAuthorizationRequest {
-                    command: "SecretCMD",
-                    args: None,
-                    cwd: None,
-                    env: None,
-                    color_depth: ColorDepth::Truecolor,
-                    term: None,
-                })
-                .is_err()
-        );
-        assert!(
-            cd.confinement
-                .authorize(&SpawnAuthorizationRequest {
-                    command: "secretcmd",
-                    args: None,
-                    cwd: None,
-                    env: None,
+                    env: Some(&env_secret_lower),
                     color_depth: ColorDepth::Truecolor,
                     term: None,
                 })
                 .is_ok(),
-            "inline (?-i:Secret) must not deny lowercase secretcmd"
+            "inline (?-i:Secret) must not deny lowercase secretkey"
         );
     }
 }

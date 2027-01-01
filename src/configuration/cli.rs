@@ -135,13 +135,10 @@ pub struct ServeOptions {
     #[arg(long = "allow-command", default_value_t = false)]
     pub allow_command: bool,
 
-    /// Full-match regex authorizing bare command names on the CLI grant.
-    #[arg(long = "command-regex", value_name = "PATTERN")]
-    pub command_regex: Option<String>,
-
-    /// Full-match regex authorizing canonical UTF-8 paths on the CLI grant.
-    #[arg(long = "command-path-regex", value_name = "PATTERN")]
-    pub command_path_regex: Option<String>,
+    /// Exact bare command name or path-bearing executable literal authorized
+    /// on the CLI grant (repeatable).
+    #[arg(long = "command-constraint", value_name = "CMD_OR_PATH")]
+    pub command_constraint: Vec<String>,
 
     /// Permits arbitrary runtime arguments on the CLI grant.
     #[arg(long = "allow-arguments", default_value_t = false)]

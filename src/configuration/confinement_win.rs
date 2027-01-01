@@ -1,15 +1,18 @@
 //! Windows-specific path normalization, native PE validation, NTFS
 //! per-directory case-sensitivity probing, OS object equivalence, and
-//! conservative allow / dual exact-or-folded deny regex helpers.
+//! dual exact-or-folded deny regex helpers.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+#[path = "confinement_win_id.rs"]
+mod file_id;
 #[path = "confinement_win_regex.rs"]
 mod regex_match;
 
-pub use regex_match::{AllowRegex, DualRegex};
+pub use file_id::*;
+pub use regex_match::DualRegex;
 
 /// Reports whether `value` begins with a Windows drive prefix (`[A-Za-z]:`).
 #[must_use]
@@ -24,6 +27,53 @@ pub fn has_windows_drive_prefix(value: &str) -> bool {
 pub fn is_windows_drive_relative(value: &str) -> bool {
     has_windows_drive_prefix(value)
         && !matches!(value.as_bytes().get(2), Some(b'\\' | b'/'))
+}
+
+/// Reports whether a single path component would be re-parsed as a Windows
+/// drive prefix or rooted path if passed to `PathBuf::push` / `PathBuf::join`.
+#[must_use]
+pub fn is_windows_prefix_component(segment: &str) -> bool {
+    has_windows_drive_prefix(segment)
+        || segment.starts_with('\\')
+        || segment.starts_with('/')
+}
+
+/// Reports whether `raw` contains a Windows drive-prefix segment (`[A-Za-z]:`)
+/// anywhere AFTER any valid leading drive or verbatim/UNC prefix (for example
+/// `dir\D:tool.exe`, `missing\D:`, or `C:\dir\D:foo`).
+#[must_use]
+pub fn has_embedded_windows_drive_component(raw: &str) -> bool {
+    let norm = raw.replace('/', "\\");
+    let rest = if let Some(after) = norm.strip_prefix(r"\\?\") {
+        let upper = after.to_ascii_uppercase();
+        if upper.starts_with("UNC\\") {
+            &after[4..]
+        } else if after.len() >= 3
+            && after.as_bytes()[0].is_ascii_alphabetic()
+            && after.as_bytes()[1] == b':'
+            && after.as_bytes()[2] == b'\\'
+        {
+            &after[3..]
+        } else {
+            after
+        }
+    } else if let Some(after) = norm.strip_prefix(r"\\") {
+        after
+    } else if has_windows_drive_prefix(&norm) {
+        &norm[2..]
+    } else {
+        norm.as_str()
+    };
+    rest.split('\\').any(has_windows_drive_prefix)
+}
+
+/// Reports whether `value` is a Windows root-relative path lacking a drive or
+/// UNC prefix (e.g., `\dir`, `/dir`, `\`, or `/`).
+#[must_use]
+pub fn is_windows_root_relative(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    matches!(bytes.first(), Some(b'\\' | b'/'))
+        && !matches!(bytes.get(1), Some(b'\\' | b'/'))
 }
 
 /// Reports whether `value` is an absolute Windows directory path suitable for
@@ -75,16 +125,21 @@ pub fn is_windows_device_or_reserved_path(raw: &str) -> bool {
             return true;
         }
     }
-    for segment in norm.split('\\') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment == "?"
-            || (segment.len() == 2
-                && segment.as_bytes()[0].is_ascii_alphabetic()
-                && segment.as_bytes()[1] == b':')
-        {
+    for (idx, segment) in norm.split('\\').enumerate() {
+        if segment.is_empty() || segment == "." || segment == ".." {
             continue;
+        }
+        let is_leading_drive = segment.len() == 2
+            && segment.as_bytes()[0].is_ascii_alphabetic()
+            && segment.as_bytes()[1] == b':'
+            && (idx == 0 || (idx == 3 && norm.starts_with(r"\\?\")));
+        let is_verbatim_qmark =
+            idx == 2 && segment == "?" && norm.starts_with(r"\\?\");
+        if is_leading_drive || is_verbatim_qmark {
+            continue;
+        }
+        if has_windows_drive_prefix(segment) {
+            return true;
         }
         if is_reserved_dos_device_name(segment) {
             return true;
@@ -352,38 +407,6 @@ pub fn is_dir_verified_case_insensitive(dir: &Path) -> bool {
     status == 0 && (info.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0
 }
 
-/// Positively verifies that EVERY directory in `path`'s ancestry (excluding
-/// the drive root prefix) has `FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0`.
-#[cfg(windows)]
-#[must_use]
-pub fn is_ancestry_verified_case_insensitive(path: &Path) -> bool {
-    let start_dir = if path.is_dir() {
-        path
-    } else {
-        match path.parent() {
-            Some(p) => p,
-            None => return false,
-        }
-    };
-    let mut checked_any = false;
-    let mut cur: Option<&Path> = Some(start_dir);
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
-        }
-        if !is_dir_verified_case_insensitive(dir) {
-            return false;
-        }
-        checked_any = true;
-        let next = dir.parent();
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    checked_any
-}
-
 /// Compares two strings via Win32 `CompareStringOrdinal(..., bIgnoreCase=TRUE)`
 /// (native Windows filesystem ordinal folding; does NOT fold Kelvin sign
 /// `U+212A` to ASCII `K`).
@@ -406,210 +429,6 @@ pub fn compare_ordinal_ignore_case(a: &str, b: &str) -> bool {
         CompareStringOrdinal(wa.as_ptr(), len_a, wb.as_ptr(), len_b, 1)
     };
     rc == CSTR_EQUAL
-}
-
-/// Checks native OS object identity equality via
-/// `GetFileInformationByHandleEx(FileIdInfo)` (`VolumeSerialNumber` +
-/// `FileId`).
-#[cfg(windows)]
-#[must_use]
-pub fn windows_same_file_id(a: &Path, b: &Path) -> bool {
-    let (Some(id_a), Some(id_b)) =
-        (query_windows_file_id(a), query_windows_file_id(b))
-    else {
-        return false;
-    };
-    id_a == id_b
-}
-
-#[cfg(windows)]
-fn query_windows_file_id(path: &Path) -> Option<(u64, [u8; 16])> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
-        OPEN_EXISTING,
-    };
-
-    let wide: Vec<u16> = OsStr::new(path.as_os_str())
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return None;
-    }
-    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            (&raw mut info).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if ok == 0 {
-        return None;
-    }
-    Some((info.VolumeSerialNumber, info.FileId.Identifier))
-}
-
-/// Checks exact allow-side path equality on Windows using strict
-/// component-by-component correspondence plus native OS object identity
-/// (`FileIdInfo`):
-/// - Exact normalized comparison equality always succeeds.
-/// - Non-exact equality requires identical component depth where every
-///   differing component is natively case-equivalent
-///   (`CompareStringOrdinal(..., bIgnoreCase=TRUE)`, never Unicode simple
-///   folding) AND that differing component's containing directory is
-///   positively proven case-insensitive (`FileCaseSensitiveInformation`).
-/// - `FileIdInfo` equality is checked as an additional confirmation only and
-///   NEVER authorizes a hard link in a different directory or under a
-///   different filename.
-#[cfg(windows)]
-#[must_use]
-pub fn windows_allow_path_eq(candidate: &Path, granted: &Path) -> bool {
-    use std::path::Component;
-
-    if candidate == granted {
-        return true;
-    }
-    let (Some(c_str), Some(g_str)) = (candidate.to_str(), granted.to_str())
-    else {
-        return false;
-    };
-    let (Some(cn), Some(gn)) = (
-        strip_windows_verbatim_for_comparison(c_str),
-        strip_windows_verbatim_for_comparison(g_str),
-    ) else {
-        return false;
-    };
-    if cn == gn {
-        return true;
-    }
-
-    let c_path = Path::new(&cn);
-    let g_path = Path::new(&gn);
-    let c_comps: Vec<Component<'_>> = c_path.components().collect();
-    let g_comps: Vec<Component<'_>> = g_path.components().collect();
-    if c_comps.len() != g_comps.len() {
-        return false;
-    }
-
-    let mut cur_dir = PathBuf::new();
-    for (cc, gc) in c_comps.into_iter().zip(g_comps) {
-        match (cc, gc) {
-            (Component::Prefix(cp), Component::Prefix(gp)) => {
-                let (Some(cs), Some(gs)) =
-                    (cp.as_os_str().to_str(), gp.as_os_str().to_str())
-                else {
-                    return false;
-                };
-                if !compare_ordinal_ignore_case(cs, gs) {
-                    return false;
-                }
-                cur_dir.push(cp.as_os_str());
-            },
-            (Component::RootDir, Component::RootDir) => {
-                cur_dir.push(Component::RootDir.as_os_str());
-            },
-            (Component::Normal(c_name), Component::Normal(g_name)) => {
-                if c_name != g_name {
-                    let (Some(cs), Some(gs)) =
-                        (c_name.to_str(), g_name.to_str())
-                    else {
-                        return false;
-                    };
-                    if !compare_ordinal_ignore_case(cs, gs)
-                        || !is_dir_verified_case_insensitive(&cur_dir)
-                    {
-                        return false;
-                    }
-                }
-                cur_dir.push(c_name);
-            },
-            _ => return false,
-        }
-    }
-
-    windows_same_file_id(candidate, granted)
-}
-
-/// Checks allow-side `cd-constraints` ancestry on Windows (`effective_cwd` at
-/// or below `root`) using exact UTF-16 equality or verified case-insensitive
-/// native OS identity (`FileIdInfo`).
-#[cfg(windows)]
-#[must_use]
-pub fn windows_allow_path_at_or_below(
-    effective_cwd: &Path,
-    root: &Path,
-) -> bool {
-    let mut cur: Option<&Path> = Some(effective_cwd);
-    while let Some(anc) = cur {
-        if windows_allow_path_eq(anc, root) {
-            return true;
-        }
-        let next = anc.parent();
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    false
-}
-
-/// Checks fail-safe deny-side path equality on Windows (exact OR native
-/// ordinal case-insensitive OR native `FileIdInfo`).
-#[cfg(windows)]
-#[must_use]
-pub fn windows_deny_path_eq(candidate: &Path, target: &Path) -> bool {
-    if candidate == target || windows_same_file_id(candidate, target) {
-        return true;
-    }
-    if let (Some(cs), Some(ts)) = (candidate.to_str(), target.to_str()) {
-        return compare_ordinal_ignore_case(cs, ts);
-    }
-    false
-}
-
-/// Checks fail-safe deny-side `cd-constraints` ancestry on Windows (exact OR
-/// native ordinal case-insensitive OR native `FileIdInfo`).
-#[cfg(windows)]
-#[must_use]
-pub fn windows_deny_path_at_or_below(
-    effective_cwd: &Path,
-    root: &Path,
-) -> bool {
-    let mut cur: Option<&Path> = Some(effective_cwd);
-    while let Some(anc) = cur {
-        if windows_deny_path_eq(anc, root) {
-            return true;
-        }
-        let next = anc.parent();
-        if next == cur {
-            break;
-        }
-        cur = next;
-    }
-    false
 }
 
 /// Returns the matching key in `env` for `needle` (case-insensitive on

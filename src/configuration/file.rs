@@ -73,14 +73,8 @@ pub struct FileConfiguration {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AllowCommandRule {
-    /// Exact bare command name (no path separators).
-    pub command: Option<String>,
-    /// Explicit path-bearing executable literal.
-    pub command_path: Option<PathBuf>,
-    /// Full-match regex evaluated against bare command requests.
-    pub command_regex: Option<String>,
-    /// Full-match regex evaluated against canonical UTF-8 executable paths.
-    pub command_path_regex: Option<String>,
+    /// Exact bare command name or path-bearing executable literal.
+    pub command: String,
     /// Permits arbitrary runtime arguments (excluding NUL bytes).
     #[serde(default)]
     pub allow_arguments: bool,
@@ -89,7 +83,7 @@ pub struct AllowCommandRule {
     /// Permits arbitrary existing runtime working directories.
     #[serde(default)]
     pub allow_cd: bool,
-    /// Canonicalized directory roots governing effective launch `cwd`.
+    /// Directory roots governing effective launch `cwd`.
     #[serde(default)]
     pub cd_constraints: Vec<PathBuf>,
     /// Permits arbitrary valid runtime environment variable overrides.
@@ -103,14 +97,9 @@ pub struct AllowCommandRule {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DenyCommandRule {
-    /// Exact bare command name (also binds startup trusted-`PATH` target).
-    pub command: Option<String>,
-    /// Explicit path-bearing executable literal.
-    pub command_path: Option<PathBuf>,
-    /// Full-match regex against bare name or canonical basename.
-    pub command_regex: Option<String>,
-    /// Full-match regex against canonical UTF-8 executable path.
-    pub command_path_regex: Option<String>,
+    /// Exact bare command name (binds startup trusted-`PATH` target) or
+    /// path-bearing executable literal.
+    pub command: String,
     /// Per-token existential full-match regex across `args`.
     pub argument_regex: Option<String>,
     /// Joined-argv full-match regex across `args.join(" ")`.

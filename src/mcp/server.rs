@@ -721,10 +721,10 @@ pub async fn serve_stdio(cfg: Configuration) -> Result<(), PtyError> {
         tracing::warn!(
             "starting in default-deny confinement mode with zero command \
              allow grants; spawn_session will refuse all commands until \
-             grants are configured via CLI flags (--command-path-regex, \
-             --command-regex, --allow-command, --cd-constraint, \
-             --allow-arguments) or [[allow-commands]] in intuitor.toml \
-             (configuration directory: '{}')",
+             grants are configured via CLI flags (--command-constraint, \
+             --allow-command, --cd-constraint, --allow-arguments) or \
+             [[allow-commands]] in intuitor.toml (configuration directory: \
+             '{}')",
             cfg.configuration_directory.display(),
         );
     }

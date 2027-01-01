@@ -1,15 +1,12 @@
 //! End-to-end stdio JSON-RPC integration tests driving the compiled `intuitor`
 //! binary over real stdin/stdout pipes.
 
-#[path = "mcp_stdio_harness.rs"]
-mod harness;
-
 use std::path::Path;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use harness::{StdioClient, parse_tool_error};
+use crate::mcp_stdio_harness::{StdioClient, parse_tool_error};
 
 #[test]
 fn stdio_discover_before_initialize_and_default_deny_enforced() {
@@ -47,7 +44,7 @@ fn stdio_discover_before_initialize_and_default_deny_enforced() {
     let denied_msg = err["message"].as_str().unwrap();
     assert!(
         denied_msg.contains("default-deny")
-            && denied_msg.contains("--command-path-regex")
+            && denied_msg.contains("--command-constraint")
             && denied_msg.contains("[[allow-commands]]"),
         "expected actionable zero-grant hint, got: {denied_msg}"
     );
@@ -76,7 +73,7 @@ fn stdio_discover_before_initialize_and_default_deny_enforced() {
     assert!(status.success(), "server must exit cleanly on stdin EOF");
     assert!(
         stderr.contains("default-deny confinement mode")
-            && stderr.contains("--command-path-regex")
+            && stderr.contains("--command-constraint")
             && stderr.contains("intuitor.toml"),
         "expected startup default-deny warning on stderr, got: {stderr}"
     );

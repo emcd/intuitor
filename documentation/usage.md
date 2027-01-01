@@ -57,8 +57,7 @@ Invoke the stdio MCP server with either `intuitor [OPTIONS]` or `intuitor serve 
 |---|---|
 | `-C`, `--cd <DIR>` (alias `--cwd`) | Default startup working directory for spawned sessions. |
 | `--allow-command` | Permits any executable on the CLI grant (still subject to deny rules). |
-| `--command-regex <PATTERN>` | Full-match regex authorizing bare command names on the CLI grant. |
-| `--command-path-regex <PATTERN>` | Full-match regex authorizing canonical UTF-8 executable paths on the CLI grant. |
+| `--command-constraint <CMD_OR_PATH>` | Repeatable exact bare command name or relative/absolute executable path on the CLI grant (mutually exclusive with `--allow-command`). |
 | `--allow-arguments` | Permits arbitrary runtime arguments (excluding NUL bytes) on the CLI grant. |
 | `--arguments-regex <PATTERN>` | Full-match regex over joined runtime arguments on the CLI grant. |
 | `--allow-cd` | Permits arbitrary existing runtime `cwd` overrides on the CLI grant. |
@@ -101,10 +100,10 @@ arguments-regex = "^(run|test)( --[a-z0-9-]+)*$"
 cd-constraints = ["/path/to/workspace"]
 
 [[allow-commands]]
-command-path = "/usr/bin/python3"
+command = "target/debug/my-tui"
 allow-arguments = true
 cd-constraints = ["/path/to/workspace"]
-envvar-regex = "^(PYTHONUNBUFFERED|NO_COLOR)$"
+envvar-regex = "^(RUST_LOG|NO_COLOR)$"
 
 [[deny-commands]]
 command = "vim"
@@ -116,8 +115,8 @@ argument-regex = "^(-c|--cmd)$"
 1. **Fail-closed default:** Starting Intuitor with no CLI allow flags and no `[[allow-commands]]` rules starts the server normally (`help` and `list_sessions` work), while every `spawn_session` call returns `confinement_denied`.
 2. **Single complete grant:** A spawn request must satisfy **all** predicates (command, arguments, effective `cwd`, and runtime `env`) of **one** grant (either the CLI grant or a single `[[allow-commands]]` table). Partial grants never combine across entries.
 3. **Global deny precedence:** Every `[[deny-commands]]` entry is evaluated across all requests. If all specified predicates on a deny entry match, the request is denied even if an allow grant matched. A bare `command = "vim"` deny rule also binds the startup trusted-`PATH` target so explicit invocations of that canonical path are denied.
-4. **Canonical `cwd` containment:** Runtime `cwd` values and `--cd-constraint` / `cd-constraints` roots are canonicalized; symlinks escaping a granted root are refused. When `cd-constraints` are set, the effective launch directory (including when `cwd` is omitted) must resolve inside a granted root.
-5. **Trust boundary:** Execution confinement governs only what Intuitor spawns and with what initial arguments, directory, and environment. It is not an OS sandbox; admitted interactive processes execute with Intuitor's host user privileges.
+4. **Pre-build startup resilience and canonical containment:** Path-bearing `command` / `--command-constraint` literals and `cd-constraints` / `--cd-constraint` roots resolve relative to the startup `-C` directory and do not require the target binary or directory to exist at startup. Existing ancestors are validated component-by-component (rejecting dangling links and traversal over missing or non-directory segments) and missing tails are anchored to the canonicalized longest existing directory prefix. At spawn time, runtime executables and `cwd` values must exist and resolve canonically inside the anchored path; symlinks escaping a granted root are refused.
+5. **Trust boundary:** Execution confinement governs only what Intuitor spawns and with what initial arguments, directory, and environment. It is not an OS sandbox; admitted interactive processes execute with Intuitor's host user privileges. For deferred (not-yet-existing) paths, confinement assumes that the canonicalized existing ancestor directory (and any directory along a configured path) is writable only by actors trusted to materialize the granted binary or directory.
 
 ### Windows Confinement and Environment Notes
 
@@ -198,7 +197,7 @@ Intuitor exposes 10 tools over MCP stdio (`rmcp` 3.x). All Intuitor tool names, 
 
 ### MCP Client Configuration
 
-For wiring a single compiled TUI binary (the most common setup for TUI testing), grant that binary path explicitly via `--command-path-regex` (or place an `[[allow-commands]]` table in `$XDG_CONFIG_HOME/intuitor/intuitor.toml` and launch bare `["intuitor", "serve"]`):
+For wiring a single compiled TUI binary (the most common setup for TUI testing), grant that binary path explicitly via `--command-constraint` (or place an `[[allow-commands]]` table with `command = "target/debug/my-tui"` in `$XDG_CONFIG_HOME/intuitor/intuitor.toml` and launch bare `["intuitor", "serve"]`). The server starts cleanly even before `cargo build` creates the binary:
 
 ```json
 {
@@ -209,7 +208,8 @@ For wiring a single compiled TUI binary (the most common setup for TUI testing),
         "serve",
         "-C", "/path/to/workspace",
         "--cd-constraint", "/path/to/workspace",
-        "--command-path-regex", "^/path/to/workspace/target/(debug|release)/my-tui$",
+        "--command-constraint", "target/debug/my-tui",
+        "--command-constraint", "target/release/my-tui",
         "--allow-arguments"
       ]
     }
@@ -217,7 +217,7 @@ For wiring a single compiled TUI binary (the most common setup for TUI testing),
 }
 ```
 
-For broader toolchains (such as `cargo` or `pytest`), combine `--command-regex` with `--clear-environment` and explicit `--inherit-envvar` entries:
+For broader toolchains (such as `cargo` or `pytest`), repeat `--command-constraint` with `--clear-environment` and explicit `--inherit-envvar` entries:
 
 ```json
 {
@@ -228,7 +228,9 @@ For broader toolchains (such as `cargo` or `pytest`), combine `--command-regex` 
         "serve",
         "-C", "/path/to/workspace",
         "--cd-constraint", "/path/to/workspace",
-        "--command-regex", "^(cargo|pytest|sh)$",
+        "--command-constraint", "cargo",
+        "--command-constraint", "pytest",
+        "--command-constraint", "sh",
         "--allow-arguments",
         "--clear-environment",
         "--inherit-envvar", "PATH",

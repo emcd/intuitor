@@ -8,6 +8,12 @@
 #[path = "integration/mcp_stdio.rs"]
 mod mcp_stdio;
 #[cfg(unix)]
+#[path = "integration/mcp_stdio_deferred.rs"]
+mod mcp_stdio_deferred;
+#[cfg(unix)]
+#[path = "integration/mcp_stdio_harness.rs"]
+mod mcp_stdio_harness;
+#[cfg(unix)]
 #[path = "integration/pty_launch.rs"]
 mod pty_launch;
 #[cfg(unix)]

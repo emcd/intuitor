@@ -33,13 +33,13 @@ The crate also exposes its pure-Rust capture engine (`intuitor::capture`) and co
 
 Starting `intuitor` (or `intuitor serve`) with no confinement flags launches the stdio MCP server in default-deny mode (emitting a startup warning on `stderr`): `help` and `list_sessions` work immediately while every `spawn_session` call is refused with `confinement_denied`.
 
-Grant explicit command, argument, working-directory, and environment boundaries when launching the server for interactive TUI testing. Confinement governs only what Intuitor launches and is not an OS sandbox; any admitted interactive program executes with Intuitor's host user authority. For wiring a single compiled TUI binary:
+Grant explicit command, argument, working-directory, and environment boundaries when launching the server for interactive TUI testing. Confinement governs only what Intuitor launches and is not an OS sandbox; any admitted interactive program executes with Intuitor's host user authority. For wiring a single compiled TUI binary (even before `target/debug/my-tui` is built):
 
 ```sh
 intuitor \
   -C /path/to/workspace \
   --cd-constraint /path/to/workspace \
-  --command-path-regex '^/path/to/workspace/target/(debug|release)/my-tui$' \
+  --command-constraint target/debug/my-tui \
   --allow-arguments \
   --sessions-max 8 \
   --color-scheme tokyo-night
@@ -53,7 +53,7 @@ color-scheme = "tokyo-night"
 cache-files-max = 128
 
 [[allow-commands]]
-command-path-regex = "^/path/to/workspace/target/(debug|release)/my-tui$"
+command = "target/debug/my-tui"
 allow-arguments = true
 cd-constraints = ["/path/to/workspace"]
 

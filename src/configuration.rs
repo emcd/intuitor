@@ -5,6 +5,7 @@ pub mod cli;
 pub mod confinement;
 mod confinement_compile;
 pub mod confinement_env;
+mod confinement_path;
 pub mod confinement_win;
 pub mod file;
 pub mod logging;
@@ -20,8 +21,8 @@ pub use crate::capture::ColorDepth;
 
 pub use cli::{Cli, Command, ServeOptions};
 pub use confinement::{
-    AllowGrant, AuthorizedSpawn, ConfinementError, ConfinementPolicy,
-    DenyRule, SpawnAuthorizationRequest,
+    AllowGrant, AuthorizedSpawn, CommandLiteral, ConfinementError,
+    ConfinementPolicy, DenyRule, SpawnAuthorizationRequest,
 };
 pub use file::{
     AllowCommandRule, CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR,
