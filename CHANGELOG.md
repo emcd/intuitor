@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Fixed
+
+- Re-verify child process ownership (`probe_exit_no_reap`) before inspecting or signaling a remembered process group during teardown when the direct child has already exited and remains unreaped, preventing signals to an unowned or recycled PGID after unexpected `ECHILD` ownership loss.
+- Eliminate wall-clock scheduling races in macOS late-lifecycle fallback teardown tests and Windows detached-write `CancelIoEx` slot-retention tests while preserving `WindowsFaultHooks` compatibility via an additive `WindowsPtyRuntime::with_hooks_and_pending_write_cancel` constructor.
+
 ## [0.3.0] - 2027-01-02
 
 ### Changed
