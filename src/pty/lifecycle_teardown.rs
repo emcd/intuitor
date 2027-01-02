@@ -319,14 +319,16 @@ fn refresh_exit_no_reap(
     supervisor: &dyn ProcessSupervisor,
     progress: Option<&TeardownProgress>,
 ) {
-    if !*alive || *ownership_lost {
+    if *ownership_lost || (!*alive && pgid.is_none()) {
         return;
     }
     match supervisor.probe_exit_no_reap(child_pid) {
         WaitProbe::Running | WaitProbe::Error(_) => {},
         WaitProbe::Exited(status) => {
             *alive = false;
-            *exit_status = Some(status);
+            if exit_status.is_none() {
+                *exit_status = Some(status);
+            }
             if let Some(p) = progress {
                 p.record_exit(status);
             }

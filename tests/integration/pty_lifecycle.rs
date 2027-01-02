@@ -632,19 +632,9 @@ async fn lost_ownership_echild_invalidates_pgid_with_zero_delayed_signals() {
     }
     impl ProcessSupervisor for LostOwnershipSupervisor {
         fn probe_exit_no_reap(&self, pid: u32) -> WaitProbe {
-            if self.lost.load(Ordering::Acquire) {
-                return WaitProbe::OwnershipLost;
-            }
             self.inner.probe_exit_no_reap(pid)
         }
         fn try_reap(&self, pid: u32) -> ReapProbe {
-            if self.lost.load(Ordering::Acquire) {
-                // Reap real child silently so test leaves no zombie, while
-                // reporting OwnershipLost (ECHILD) to lifecycle owner.
-                let _ = self.inner.signal_group(pid, SignalKind::SigKill);
-                let _ = self.inner.try_reap(pid);
-                return ReapProbe::OwnershipLost;
-            }
             self.inner.try_reap(pid)
         }
         fn signal_group(
@@ -664,6 +654,11 @@ async fn lost_ownership_echild_invalidates_pgid_with_zero_delayed_signals() {
             leader_pid: u32,
             leader_exited: bool,
         ) -> GroupState {
+            if self.lost.load(Ordering::Acquire) {
+                // Simulate a non-empty group so teardown would signal `pgid`
+                // if it failed to re-verify zombie ownership before signaling.
+                return GroupState::Occupied;
+            }
             self.inner.inspect_group(pgid, leader_pid, leader_exited)
         }
     }
@@ -692,11 +687,25 @@ async fn lost_ownership_echild_invalidates_pgid_with_zero_delayed_signals() {
         })
         .await
         .expect("spawn");
-    let _ = mgr
+    let waited = mgr
         .wait_for(s.session_id, WaitCondition::Exit, 3_000, None)
-        .await;
-    // Simulate unexpected ECHILD ownership loss before close_session.
+        .await
+        .expect("wait_for exit");
+    assert!(waited.matched, "child must exit before external reap");
+    assert_eq!(waited.exit_status, Some(0));
+
+    // Act as an external reaper consuming the real WNOWAIT zombie so real
+    // `waitid` inside `probe_exit_no_reap` returns ECHILD (`OwnershipLost`)
+    // and zero zombie is leaked.
+    assert!(
+        matches!(
+            sup.inner.try_reap(s.pid),
+            ReapProbe::Reaped(st) if st.as_numeric() == Some(0)
+        ),
+        "external reap must consume real child zombie cleanly"
+    );
     sup.lost.store(true, Ordering::Release);
+
     let close = mgr
         .close_session(s.session_id, SignalKind::SigTerm, Some(500))
         .await
