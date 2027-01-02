@@ -84,9 +84,9 @@ A `spawn_session` request SHALL be authorized **if and only if**:
    precedence, evaluated before all allow grants), **AND**
 2. **At least one single complete grant** simultaneously authorizes all four
    request dimensions (`command`, `args`, `cwd`, and runtime `env`):
-   - Either the **CLI grant** as a unit (active only when `--allow-command`,
-     `--command-regex`, or `--command-path-regex` is set, paired exclusively
-     with the CLI's own `args`, `cd`, and `env` flags), **OR**
+   - Either the **CLI grant** as a unit (active only when `--allow-command` or
+     `--command-constraint` is set, paired exclusively with the CLI's own
+     `args`, `cd`, and `env` flags), **OR**
    - A single self-contained **`[[allow-commands]]` entry** whose command,
      argument, working-directory, and environment predicates ALL authorize the
      request (omitted predicates on a TOML allow entry default to disabled and
@@ -112,53 +112,88 @@ Two partial grants MUST NEVER be combined to authorize a single request.
     Windows) SHALL resolve relative paths against the single canonicalized
     effective `cwd` (below), canonicalize to an existing executable file, and
     fail closed if resolution fails. On Windows, drive-relative paths lacking a
-    root separator (`<Drive>:<non-separator>`, e.g., `C:foo`) MUST be rejected
+    root separator (`<Drive>:<non-separator>`, e.g., `C:foo`) AND root-relative
+    paths lacking a drive or UNC prefix (`\dir`, `/dir`) MUST be rejected
     fail-closed with `confinement_denied` (never treated as bare and never
-    resolved against ambient per-drive `cwd`).
+    resolved against ambient per-drive `cwd` or ambient current drive).
   - **UTF-8 representability:** If any canonicalized executable path or
     canonicalized `cwd` cannot be represented as valid UTF-8 when evaluated
     against policy rules, the request MUST fail closed with
     `confinement_denied` (never lossy conversion).
-  - **Explicit command-subject selection (no regex-syntax sniffing):** Rules
-    MUST select bare-name vs canonical-path matching via explicit keys rather
-    than inspecting whether a regex string contains `/` (so patterns such as
-    `^[^/]+$` stay unambiguously bare-name matchers):
-    - `command`: exact bare command name (MUST NOT contain path separators or,
-      on Windows, a drive prefix; rejected at startup if it does).
-    - `command-path`: explicit path-bearing literal (MUST contain a path
-      separator and MUST NOT be a Windows drive-relative path; relative
-      literals resolve against startup `-C`, canonicalize at startup, and MUST
-      be valid UTF-8, failing closed at startup if missing, uncanonicalizable,
-      or non-UTF-8).
-    - `command-regex` (and CLI `--command-regex`): full-match regex
-      (`\A(?:<PATTERN>)\z`, `multi_line(false)`, `dot_matches_new_line(false)`)
-      against the bare command subject.
-    - `command-path-regex` (and CLI `--command-path-regex`): full-match regex
-      against the canonical UTF-8 executable path subject.
-    - CLI `--allow-command`, `--command-regex`, and `--command-path-regex` are
-      mutually exclusive (`--allow-command` authorizes both bare requests
-      resolved via trusted baseline `PATH` and canonicalized path-bearing
-      requests, subject to `[[deny-commands]]`).
+  - **Exact-only unified command selectors (shell-like literal dispatch):**
+    - `command` (required on TOML `[[allow-commands]]` / `[[deny-commands]]`)
+      and repeatable CLI `--command-constraint <CMD_OR_PATH>`: accepts either a
+      bare command name OR a path-bearing literal, dispatched unambiguously by
+      path separator (just like a shell):
+      - Without a path separator: validated as a non-empty bare literal
+        (rejecting NUL bytes, Windows drive-relative prefixes such as `C:foo`,
+        and reserved Win32 device names at startup).
+      - With a path separator: validated as valid UTF-8 without NUL bytes and
+        rejecting Windows drive-relative (`C:foo`), Windows root-relative
+        without drive/UNC prefix (`\dir`, `/dir`), and Win32 device/reserved
+        paths; relative literals anchor against canonicalized startup `-C`.
+        Startup resolution MUST validate original path components **forward**
+        before any collapsing join or whole-path canonicalization while
+        retaining the original prefix spelling for native OS `..` resolution
+        (so Windows lexical `..` collapsing cannot bypass missing-segment or
+        non-directory checks, Windows junctions under `link\..` resolve to the
+        native original-prefix parent rather than jumping to another drive, and
+        Unix `link/..` preserves native symlink-parent traversal): every
+        traversed existing prefix MUST resolve to a directory before accepting
+        `..` or descending, `..` in any missing tail MUST fail startup,
+        existing dangling symlinks or dangling NTFS junctions at either
+        ancestor or leaf MUST be distinguished from absent entries via symlink
+        metadata and rejected at startup, indeterminate metadata errors
+        (`PermissionDenied`, `ELOOP`, `NotADirectory`) MUST fail closed at
+        startup, and genuinely absent (`NotFound`) entries SHALL anchor to the
+        canonicalized longest existing directory prefix plus the literal
+        missing tail without following uncreated symlinks. At `spawn_session`
+        time, the target MUST exist, canonicalize cleanly, and match the
+        anchored canonical path (failing closed when missing or redirected by a
+        symlink/junction outside the anchored path).
+    - CLI `--allow-command` and repeatable `--command-constraint` are mutually
+      exclusive (`--allow-command` authorizes both bare requests resolved via
+      trusted baseline `PATH` and canonicalized path-bearing requests, subject
+      to `[[deny-commands]]`; repeatable `--command-constraint` forms a
+      disjunction across the supplied literals).
+    - Removed command selectors (`command-path`, `command-path-regex`,
+      `command-regex`, `--command-path-regex`, `--command-regex`) MUST NOT be
+      accepted; `clap` and TOML `deny_unknown_fields` reject them at startup.
   - **Allow vs. deny command matching & narrowed anti-alias coverage:**
-    - On **allow grants**, `command` and `command-regex` match **only** bare
-      command requests, and `command-path` and `command-path-regex` match
-      **only** canonicalized path-bearing requests (so bare allow
-      `command = "vim"` NEVER matches `./vim` or `/tmp/vim`).
+    - On **allow grants**:
+      - A bare literal (`command` / `--command-constraint` without a separator)
+        matches **only** bare command requests (so bare `command = "vim"` NEVER
+        matches `./vim` or `/tmp/vim`).
+      - A path-bearing literal (`command` / `--command-constraint` with a
+        separator) matches **only** canonicalized path-bearing requests against
+        the frozen startup-anchored canonical path.
     - On **`[[deny-commands]]`**:
-      - Exact bare `command` matches if (a) the requested bare name equals the
-        literal, OR (b) the canonical executable's basename equals the literal,
-        OR (c) the literal resolves via trusted baseline `PATH` at startup to
-        the same canonical executable path as the request (deliberately binding
-        trusted-`PATH` symlink aliases such as `PATH/vim -> /opt/editor` even
-        when invoked as `/opt/editor`).
-      - `command-regex` matches if the requested bare name OR the canonical
-        executable's basename matches `\A(?:<PATTERN>)\z` (it does NOT attempt
-        to enumerate arbitrary renamed copies or symlink targets outside
-        baseline `PATH`; operators requiring alias-proof denial of a specific
-        binary MUST use `command-path` or `command-path-regex`).
-      - `command-path` and `command-path-regex` match against the canonical
-        resolved executable path (covering both path-bearing requests and bare
-        requests resolving to that canonical path).
+      - A bare `command` literal matches if (a) the requested bare name equals
+        the literal, OR (b) the canonical executable's basename equals the
+        literal, OR (c) the literal resolves via trusted baseline `PATH` at
+        startup to the same canonical executable path as the request
+        (deliberately binding trusted-`PATH` symlink aliases such as
+        `PATH/vim -> /opt/editor` even when invoked as `/opt/editor`).
+      - A path-bearing `command` literal matches against the canonical resolved
+        executable path (covering both path-bearing requests and bare requests
+        resolving to that canonical path), checking both the startup-anchored
+        canonical target and the current canonicalized target of both the
+        anchored path and the startup-joined configured spelling when they
+        exist on disk. Runtime lookup MUST verify genuine absence by walking
+        prefixes forward with symlink metadata (never treating whole-path
+        `symlink_metadata` `NotFound` as absent when an intermediate component
+        is a dangling link). If runtime lookup for either spelling fails for
+        any indeterminate/non-absent reason (dangling intermediate or leaf
+        link, `PermissionDenied`, `ELOOP`, `NotADirectory`, non-UTF-8 canonical
+        target, Windows non-round-tripping/device target, or Windows
+        present-target `FileIdInfo` error), the deny path predicate MUST fail
+        closed as matched rather than silently disabling denial (so a
+        command-only deny rule with an indeterminate path denies all requests,
+        while a multi-predicate deny rule denies all requests matching its
+        remaining predicates). On Unix, canonical path matching resolves
+        symlinks only and does NOT equate independent hardlinks by
+        inode/device; on Windows, tri-state `FileIdInfo` additionally covers
+        NTFS hardlinks.
   - **Qualified launch & filesystem stability assumption:** On Unix, Intuitor
     launches the resolved canonical executable directly via `execve` (zero
     `ENOEXEC` shell fallback, zero implicit `SHELL` injection, zero `$HOME` cwd
@@ -168,32 +203,56 @@ Two partial grants MUST NEVER be combined to authorize a single request.
     than open file descriptor, passing the resolved verified executable path
     and verified `cwd` additionally assumes that the trusted executable, its
     ancestor directories, and the resolved `cwd` are not concurrently replaced
-    between policy evaluation and launch. Operators defending against
-    concurrent local path replacement MUST ensure trusted `PATH` directories
-    and allowed roots are not writable by untrusted actors.
+    between policy evaluation and launch, and for deferred missing anchors,
+    trusts whoever can create or populate those paths between server startup
+    and launch. Operators defending against untrusted local writers MUST ensure
+    trusted `PATH` directories, allowed parent directories, and checkout roots
+    are not writable by untrusted actors.
 - **Working directory (`-C`/`--cd`/`--cwd`, `--allow-cd`, `--cd-constraint`):**
   - Startup `-C` MUST exist, be a directory, and canonicalize at startup.
   - Every spawn has an **effective canonical `cwd`**: if runtime `cwd` is
     supplied on `spawn_session`, it MUST exist, be a directory, and
     canonicalize cleanly (any non-existent path, non-directory, broken symlink,
-    NUL byte, non-UTF-8 canonical path, Windows drive-relative path, or failed
-    canonicalization MUST fail closed with `confinement_denied` before exec);
-    if runtime `cwd` is omitted, the effective canonical `cwd` is the
-    canonicalized startup `-C` directory.
+    NUL byte, non-UTF-8 canonical path, Windows drive-relative or root-relative
+    path, or failed canonicalization MUST fail closed with `confinement_denied`
+    before exec); if runtime `cwd` is omitted, the effective canonical `cwd` is
+    the canonicalized startup `-C` directory.
   - `--allow-cd` and repeatable `--cd-constraint <PATH>` (mutually exclusive;
     and equivalently `allow-cd` / `cd-constraints` on `[[allow-commands]]`)
-    govern the effective launch directory; relative constraint paths resolve
-    against startup `-C` and canonicalize at startup.
+    govern the effective launch directory; relative constraint paths anchor
+    against canonicalized startup `-C` using the same forward component
+    validation as path-bearing `command` literals. If a constraint directory
+    exists at startup, it MUST be a directory and canonicalize cleanly
+    (existing non-directory targets and dangling symlinks/junctions MUST fail
+    startup); if a constraint directory is genuinely absent (`NotFound`),
+    startup SHALL succeed by canonicalizing its longest existing directory
+    prefix (rejecting non-directory ancestors, non-existent roots/drives,
+    dangling links, indeterminate metadata errors, or `..` components
+    traversing missing segments) and appending the literal missing tail without
+    following uncreated symlinks.
   - **Effective launch-root restriction under `--cd-constraint` /
-    `cd-constraints` (not override-only):** The **effective canonical `cwd`**
-    — whether supplied explicitly via runtime `cwd` OR defaulted from startup
-    `-C` when `cwd` is omitted — MUST canonicalize to an existing directory
-    **at or below** (exact match or strict path-component descendant of) at
-    least one canonicalized constraint root. Thus if startup `-C` lies outside
-    the constraint root(s), omitting `cwd` MUST be rejected with
-    `confinement_denied`, and any symlink (or Windows NTFS junction) inside an
-    allowed root whose canonical target resolves outside all granted roots MUST
-    be rejected with `confinement_denied`.
+    `cd-constraints` (not override-only):** On **allow grants**, the
+    **effective canonical `cwd`** — whether supplied explicitly via runtime
+    `cwd` OR defaulted from startup `-C` when `cwd` is omitted — MUST
+    canonicalize to an existing directory **at or below** (exact match or
+    strict path-component descendant of) at least one frozen startup-anchored
+    constraint root. Thus if startup `-C` lies outside the constraint root(s),
+    omitting `cwd` MUST be rejected with `confinement_denied`, and any symlink
+    (or Windows NTFS junction) inside an allowed root whose canonical target
+    resolves outside all granted roots MUST be rejected with
+    `confinement_denied`.
+  - **Deferred deny `cd-constraints` containment:** On **`[[deny-commands]]`**,
+    a `cd-constraints` predicate matches when `effective_cwd` is at or below
+    the startup-anchored root OR at or below the current canonicalized target
+    (including descendants) of either the anchored root or the startup-joined
+    configured spelling when present on disk, preserving conjunction with the
+    deny rule's other predicates. Runtime lookup MUST verify genuine absence by
+    walking prefixes forward with symlink metadata on both spellings; if
+    runtime resolution of either spelling fails for any indeterminate/non-absent
+    reason (dangling intermediate or leaf link, `PermissionDenied`, `ELOOP`,
+    `NotADirectory`, non-UTF-8, Windows non-round-tripping/device target, or
+    Windows present-target `FileIdInfo` error), that deny `cd-constraints`
+    predicate MUST fail closed as matched.
   - Under `--allow-cd` or `allow-cd = true`, omitted `cwd` (startup `-C`) and
     any existing canonicalizable runtime `cwd` are permitted.
   - When neither `allow-cd` nor `cd-constraints` is configured on the active
@@ -250,28 +309,31 @@ Two partial grants MUST NEVER be combined to authorize a single request.
     map ARE governed by the grant's environment policy and override defaults if
     permitted.
 - **TOML policy tables (`[[allow-commands]]`, `[[deny-commands]]`):**
-  - Each `[[allow-commands]]` entry SHALL require exactly one of `command`,
-    `command-path`, `command-regex`, or `command-path-regex`, and MAY scope
+  - Each `[[allow-commands]]` entry SHALL require `command`, and MAY scope
     `allow-arguments` / `arguments-regex`, `allow-cd` / `cd-constraints`, and
     `allow-envvar-assignment` / `envvar-regex`.
-  - Each `[[deny-commands]]` entry SHALL require exactly one of `command`,
-    `command-path`, `command-regex`, or `command-path-regex`, and MAY specify
-    at most one of `argument-regex` or `arguments-regex`, plus optional
+  - Each `[[deny-commands]]` entry SHALL require `command`, and MAY specify at
+    most one of `argument-regex` or `arguments-regex`, plus optional
     `cd-constraints` (matches when effective canonical `cwd` is at or below at
-    least one root) and `envvar-regex` (matches if any runtime `env` key
-    matches). All specified predicates on a deny entry form a conjunction;
-    omitted predicates match unconditionally.
+    least one anchored or current deny root) and `envvar-regex` (matches if any
+    runtime `env` key matches). All specified predicates on a deny entry form a
+    conjunction; omitted predicates match unconditionally.
 - **Trust limit:** Launch-time confinement controls only which executable,
   arguments, working directory, and environment Intuitor launches. It is NOT an
   OS sandbox: any admitted interactive program runs with the Intuitor process's
   host OS user authority and can subsequently execute arbitrary child actions.
 
-Contradictory flag pairs, invalid regex syntax, non-existent directories,
-duplicate envvar names, collisions between `--inherit-envvar` and
-`--assign-envvar`, malformed TOML policy rules (e.g., setting both `command`
-and `command-regex`, or both `argument-regex` and `arguments-regex`), and NUL
-bytes in paths/values MUST cause a non-zero exit at startup before serving MCP
-requests.
+Contradictory flag pairs, invalid regex syntax, non-existent startup `-C`
+directories, non-directory existing `cd-constraints` or traversed policy path
+ancestors, dangling symlinks or dangling NTFS junctions at policy path leaves
+or ancestors, `..` traversal through non-existent or non-directory policy path
+segments, indeterminate startup metadata errors, duplicate envvar names,
+collisions between `--inherit-envvar` and `--assign-envvar`, malformed TOML
+policy rules (e.g., setting both `argument-regex` and `arguments-regex`, or
+unknown keys such as removed `command-path`, `command-path-regex`, or
+`command-regex`), unknown CLI flags (such as removed `--command-regex` or
+`--command-path-regex`), and NUL bytes in paths/values MUST cause a non-zero
+exit at startup before serving MCP requests.
 
 #### Scenario: Bare or deny-only invocation starts cleanly and refuses all spawns
 - **WHEN** the server starts with no confinement grant flags and either no TOML
@@ -281,9 +343,12 @@ requests.
   `confinement_denied` naming the missing command grant without spawning any
   process
 
-#### Scenario: Contradictory confinement flags rejected at startup
+#### Scenario: Contradictory or removed confinement flags and TOML keys rejected at startup
 - **WHEN** the operator supplies both `--allow-cd` and `--cd-constraint /work`,
-  or both `--allow-arguments` and `--arguments-regex '^--flag$'`
+  both `--allow-arguments` and `--arguments-regex '^--flag$'`, both
+  `--allow-command` and `--command-constraint cargo`, removed CLI flags
+  `--command-regex` or `--command-path-regex`, or removed TOML keys
+  `command-path`, `command-path-regex`, or `command-regex`
 - **THEN** the CLI exits non-zero at startup with an error on `stderr`
 
 #### Scenario: Relative `--cd-constraint` resolves against startup `-C`
@@ -291,6 +356,108 @@ requests.
   shell directory `/tmp`
 - **THEN** the canonicalized constraint root is the canonical path of
   `/work/repo`
+
+#### Scenario: Unbuilt relative `command` / `--command-constraint` starts cleanly and enforces checkout identity at spawn
+- **WHEN** the server starts in `/work/repo` with `[[allow-commands]]` setting
+  `command = "target/debug/my-tui"` (or CLI
+  `--command-constraint target/debug/my-tui`) while `target/` does not yet
+  exist
+- **THEN** startup and MCP `initialize` succeed; spawning
+  `./target/debug/my-tui` while absent fails closed with `confinement_denied`;
+  after building `/work/repo/target/debug/my-tui` as a regular executable,
+  spawning `./target/debug/my-tui` succeeds; spawning a same-suffix binary in
+  another checkout (`/work/other/target/debug/my-tui`) or replacing
+  `target/debug/my-tui` with a symlink targeting an external binary fails
+  closed with `confinement_denied`; and after removing `target/debug/my-tui`
+  (`cargo clean`), spawning fails closed again until rebuilt
+
+#### Scenario: Unbuilt `[[deny-commands]]` path `command` denies direct, symlink-alias, bare PATH, and indeterminate invocations
+- **WHEN** the server starts in `/work/repo` with a permissive allow control
+  (verified to authorize an unrelated binary) plus `[[deny-commands]]` setting
+  `command = "target/debug/danger"` while `target/` does not yet exist
+- **THEN** startup succeeds; while `target/debug/danger` is genuinely absent
+  (verified by prefix), spawning the unrelated allowed binary succeeds; once
+  `target/debug/danger` is created as an executable, spawning it directly, via
+  a symlink alias, or via bare resolution when `target/debug` is on trusted
+  baseline `PATH` is rejected with `confinement_denied`; if
+  `target/debug/danger` is instead created as a leaf symlink to an
+  otherwise-allowed executable, spawning that target is rejected with
+  `confinement_denied`; if `target/debug/danger` or an intermediate ancestor
+  (`target/debug`) becomes a dangling symlink or unreadable entry on a
+  **command-only** deny rule, **all** requests (including the unrelated allowed
+  binary) fail closed with `confinement_denied`; and when that same
+  indeterminate deny command rule additionally specifies a non-matching
+  predicate (such as `cd-constraints = ["/work/only-here"]`), requests outside
+  `/work/only-here` still succeed while requests inside `/work/only-here` fail
+  closed
+
+#### Scenario: Unbuilt `[[deny-commands]]` `cd-constraints` denies direct, symlink-aliased, descendant, and indeterminate directories
+- **WHEN** the server starts in `/work/repo` with `--allow-command --allow-cd`
+  (positive control verified for `/work/ok`) plus `[[deny-commands]]` setting
+  `command = "sh"` and `cd-constraints = ["target/forbidden"]` while `target/`
+  does not yet exist
+- **THEN** startup succeeds; while `target/forbidden` is genuinely absent
+  (verified by prefix), spawning `sh` in `/work/ok` succeeds; after creating
+  `/work/repo/target/forbidden/sub`, spawning `sh` in `target/forbidden` or
+  `target/forbidden/sub` is rejected with `confinement_denied`; if
+  `target/forbidden` is instead created as a leaf symlink to `/work/existing`
+  (with descendant `/work/existing/child`), spawning `sh` in `/work/existing` or
+  `/work/existing/child` is rejected with `confinement_denied`, while spawning
+  an unblocked command (`true`) in `/work/existing` still succeeds (preserving
+  conjunction); and if `target/forbidden` or an intermediate ancestor
+  (`target`) becomes a dangling symlink or unreadable entry, spawning `sh` in
+  `/work/ok` fails closed while spawning `true` still succeeds
+
+#### Scenario: Repointed pre-existing linked ancestor on `[[deny-commands]]` denies both anchored and configured targets without over-broadening
+- **WHEN** separate fixtures under a permissive allow control start with
+  `/work/repo/target` as an existing symlink pointing to `/work/old` while the
+  configured suffix does not yet exist:
+  (a) a command fixture configures `[[deny-commands]]`
+  `command = "target/debug/danger"` (anchoring to `/work/old/debug/danger` with
+  configured spelling `/work/repo/target/debug/danger`), then repoints
+  `/work/repo/target` to `/work/new` and creates `/work/old/debug/danger`,
+  `/work/new/debug/danger`, and sibling `/work/new/debug/other`; and
+  (b) a directory fixture configures `[[deny-commands]]` `command = "sh"` and
+  `cd-constraints = ["target/forbidden"]` (anchoring to `/work/old/forbidden`
+  with configured spelling `/work/repo/target/forbidden`), then repoints
+  `/work/repo/target` to `/work/existing` and creates `/work/old/forbidden/sub`,
+  `/work/existing/forbidden/sub`, and sibling `/work/existing/child`
+- **THEN** in (a), spawning `/work/old/debug/danger` (original anchored target)
+  and `/work/new/debug/danger` (repointed configured target retaining suffix
+  `debug/danger`) are both rejected with `confinement_denied`, while sibling
+  `/work/new/debug/other` succeeds; and in (b), spawning `sh` in
+  `/work/old/forbidden`, `/work/old/forbidden/sub`, `/work/existing/forbidden`,
+  or `/work/existing/forbidden/sub` is rejected with `confinement_denied`,
+  while spawning `sh` in parent `/work/existing` or sibling
+  `/work/existing/child` succeeds and spawning an unblocked command (`true`) in
+  `/work/existing/forbidden` succeeds
+
+#### Scenario: Unbuilt allow `cd-constraints` root starts cleanly and keeps allow anchor frozen
+- **WHEN** the server starts in `/work/repo` with `--allow-command` and
+  `--cd-constraint target/scratch` while `target/` does not yet exist
+- **THEN** startup succeeds; spawning with `cwd = "target/scratch"` while
+  absent fails closed with `confinement_denied`; after creating
+  `/work/repo/target/scratch`, spawning with `cwd = "target/scratch"` succeeds;
+  and if `target/scratch` is instead a symlink to `/etc`, spawning fails closed
+  with `confinement_denied`
+
+#### Scenario: Forward traversal validation rejects missing-tail `..`, non-directory traversal, and dangling links at startup
+- **WHEN** a `command`, `--command-constraint`, or `--cd-constraint` policy
+  specifies (a) `nonexistent/../bin/app` (even when `bin/app` exists, including
+  on Windows where Win32 would lexically collapse `nonexistent\..`), (b)
+  `Cargo.toml/../bin/app` or `Cargo.toml/app` where `Cargo.toml` is a regular
+  file, (c) a dangling symlink or dangling NTFS junction at the leaf or an
+  ancestor directory, or (d) a regular file as `--cd-constraint`
+- **THEN** startup exits non-zero with `InvalidPolicy` on `stderr`, while valid
+  `../existing-sibling/target/debug/app` (where `../existing-sibling` is an
+  existing directory) succeeds at startup
+
+#### Scenario: Repeatable `--command-constraint` supports mixed bare and path literals
+- **WHEN** the operator starts with
+  `--command-constraint cargo --command-constraint target/debug/my-tui --allow-arguments`
+- **THEN** bare `cargo` resolves via trusted baseline `PATH` (while `./cargo`
+  is refused), and `./target/debug/my-tui` matches only the anchored checkout
+  binary
 
 #### Scenario: Per-command TOML `[[allow-commands]]` isolates argument permissions
 - **WHEN** `intuitor.toml` defines `[[allow-commands]]` allowing
@@ -333,17 +500,10 @@ requests.
   server rejects the call with `confinement_denied` without spawning any
   process
 
-#### Scenario: Explicit `command-regex` subject is never misclassified by `/` in pattern
-- **WHEN** `[[allow-commands]]` specifies `command-regex = "^[^/]+$"`
-- **THEN** it evaluates strictly as a bare-command regex (matching bare
-  `"cargo"` via trusted baseline `PATH`, and rejecting path-bearing
-  `"/usr/bin/cargo"`), whereas `command-path-regex` evaluates strictly against
-  canonical executable paths
-
-#### Scenario: Bare deny binds trusted-PATH symlink alias and canonical deny covers arbitrary aliases
+#### Scenario: Bare deny binds trusted-PATH symlink alias and path deny covers arbitrary aliases
 - **WHEN** trusted baseline `PATH` resolves `vim` to `/opt/editor`, an allow
-  grant permits `command-path = "/opt/editor"`, and `[[deny-commands]]`
-  specifies `command = "vim"` (or `command-path = "/opt/editor"`)
+  grant permits `command = "/opt/editor"`, and `[[deny-commands]]` specifies
+  `command = "vim"` (or `command = "/opt/editor"`)
 - **THEN** spawning `command = "/opt/editor"` is rejected with
   `confinement_denied` because startup alias binding / canonical path deny
   matches `/opt/editor`
@@ -364,16 +524,20 @@ requests.
 
 ### Requirement: Windows Execution Confinement, Path Normalization, and Case-Insensitive Environment Semantics
 On Windows, execution confinement SHALL preserve single-complete-grant
-authorization, global `[[deny-commands]]` precedence, startup canonicalization,
-and fail-closed default-deny behavior while enforcing Windows-native path,
-executable, and environment semantics:
-- **Drive-relative refusal & device rejection:** Drive-relative paths lacking a
-  root separator (`<Drive>:<non-separator>`, e.g., `C:foo`) in `command`,
-  `cwd`, or config path fields MUST fail closed with `confinement_denied` (or
-  startup error) without consulting ambient per-drive `cwd` (`=C:`). Raw Win32
-  device paths (`\\.\...`, `\\?\GLOBALROOT\...`), reserved DOS device names,
-  NUL bytes, and non-UTF-8 canonical paths MUST fail closed with
-  `confinement_denied`.
+authorization, global `[[deny-commands]]` precedence, forward-validated
+startup canonicalization (including longest-existing-ancestor resolution for
+unbuilt targets, rejection of `absent\..` / `file\..` before Win32 lexical
+collapsing, and rejection of dangling symlinks/junctions), and fail-closed
+default-deny behavior while enforcing Windows-native path, executable, and
+environment semantics:
+- **Drive-relative, root-relative, & device rejection:** Drive-relative paths
+  lacking a root separator (`<Drive>:<non-separator>`, e.g., `C:foo`) AND
+  root-relative paths lacking a drive or UNC prefix (`\dir`, `/dir`) in
+  `command`, `cwd`, or config path fields MUST fail closed with
+  `confinement_denied` (or startup error) without consulting ambient per-drive
+  `cwd` (`=C:`) or ambient current drive. Raw Win32 device paths (`\\.\...`,
+  `\\?\GLOBALROOT\...`), reserved DOS device names, NUL bytes, and non-UTF-8
+  canonical paths MUST fail closed with `confinement_denied`.
 - **Comparison-only prefix stripping with round-trip launch verification:**
   Stripping `\\?\<Drive>:\...` to `<DRIVE>:\...` (uppercase drive letter) and
   `\\?\UNC\<server>\<share>\...` to `\\<server>\<share>\...` SHALL serve
@@ -386,23 +550,27 @@ executable, and environment semantics:
 - **Per-directory case-sensitivity & native equivalence (no Unicode-folding spoofing):**
   Unconditional case-folding or regex Unicode simple case-folding MUST NOT be
   used on Windows allow grants, because Windows NTFS directories can be marked
-  case-sensitive (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`) AND regex Unicode simple
-  folding does not equal Windows filesystem equivalence (e.g., Unicode Kelvin
-  sign `U+212A` `K` folds to ASCII `K`/`k` under regex Unicode folding, whereas
-  NTFS does not equate `U+212A` with `K`).
-  - For **exact allow grants** (`cd-constraints` root ancestry and exact
-    `command-path` equality): drive letters compare case-insensitively, exact
-    UTF-16 component matches succeed, and non-exact equivalence is permitted
-    ONLY via verified native Windows filesystem equivalence (containing
-    directory positively verified case-insensitive via
+  case-sensitive (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`) AND Unicode simple folding
+  does not equal Windows filesystem equivalence (e.g., Unicode Kelvin sign
+  `U+212A` `K` folds to ASCII `K`/`k`, whereas NTFS does not equate `U+212A`
+  with `K`).
+  - For **exact allow grants** (`cd-constraints` root ancestry and exact bare
+    or path-bearing `command` / `--command-constraint` equality): drive letters
+    compare case-insensitively, exact UTF-16 component matches succeed, and
+    non-exact equivalence is permitted ONLY via verified native Windows
+    filesystem equivalence (containing directory — or searched baseline `PATH`
+    prefix for bare commands — positively verified case-insensitive via
     `NtQueryInformationFile(..., FileCaseSensitiveInformation)` with
     `FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0`, paired with native OS identity
     equivalence via `GetFileInformationByHandleEx(FileIdInfo)` or
     `CompareStringOrdinal` — NEVER Unicode simple folding); if a directory is
     case-sensitive or unproven, exact case-sensitive matching is required.
-  - For **`[[deny-commands]]`** (`command`, `command-path`, `cd-constraints`):
-    match exact OR native case-folded so a deny rule never misses a case
-    variant.
+  - For **`[[deny-commands]]`** (`command`, `cd-constraints`): match exact OR
+    native case-folded OR tri-state `FileIdInfo` identity (covering NTFS
+    hardlinks as well as startup-anchored and current symlink/junction targets,
+    and preserving `FileIdInfo` open/query errors on a present deny target as
+    `Indeterminate` fail-closed rather than collapsing to `false`) so a deny
+    rule never misses a case or alias variant.
 - **Native-executable-only bare `PATH` resolution:** Bare command resolution
   SHALL search only **absolute** existing directory entries in the server's
   trusted baseline `PATH` (split on `;`, ignoring empty and relative entries),
@@ -410,66 +578,62 @@ executable, and environment semantics:
   `<name>.exe`, and `<name>.com`, and validating PE magic headers (`MZ` +
   `PE\0\0`). Batch and script files (`.bat`, `.cmd`, `.ps1`) MUST NOT resolve
   as bare executables or pass path-bearing executable validation.
-- **Conservative ASCII allow regexes, dual exact-or-folded deny regexes, & envvar matching:**
+- **Windows deny bare matching & envvar matching:**
   - On Windows, `[[deny-commands]]` exact bare `command` SHALL match
     case-insensitively against the requested bare name (with or without
     `.exe`/`.com`), the canonical basename (with or without `.exe`/`.com`), and
     the startup baseline-`PATH` canonical target.
-  - On Windows, **allow-grant** `command-regex` and `command-path-regex` SHALL
-    require **exact (case-sensitive)** matching by default, and MAY apply
-    automatic **ASCII-only** case-insensitive matching (NEVER Unicode simple
-    folding, so `U+212A` never folds to `K`) ONLY when BOTH (a) the matched
-    baseline `PATH` directory (for `command-regex`) or full canonical ancestry
-    excluding drive letter (for `command-path-regex`) is positively verified
-    case-insensitive (`FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0`), AND (b) the
-    subject is pure ASCII; for any non-ASCII subject or any
-    case-sensitive/unproven directory, exact case-sensitive matching is
-    required.
-  - On Windows, **`[[deny-commands]]`** `command-regex`, `command-path-regex`,
-    and `envvar-regex` SHALL evaluate **exact OR folded**: compile both the
-    exact anchored pattern `\A(?:<PATTERN>)\z` and the folded pattern with
-    outer `case_insensitive(true)` (preserving local inline flags such as
-    `(?-i:...)` within `<PATTERN>`), triggering denial if EITHER branch
-    matches so negated character classes (e.g., `[^a]` matching `"A"` via the
-    exact branch) cannot lose exact matches under folding, while
-    `arguments-regex` and `argument-regex` remain case-sensitive.
+  - On Windows, **`[[deny-commands]]`** `envvar-regex` SHALL evaluate **exact
+    OR folded**: compile both the exact anchored pattern `\A(?:<PATTERN>)\z`
+    and the folded pattern with outer `case_insensitive(true)` (preserving
+    local inline flags such as `(?-i:...)` within `<PATTERN>`), triggering
+    denial if EITHER branch matches so negated character classes (e.g., `[^a]`
+    matching `"A"` via the exact branch) cannot lose exact matches under
+    folding, while `arguments-regex` and `argument-regex` remain
+    case-sensitive.
   - On Windows, baseline and runtime environment variable names SHALL be
     deduplicated and matched case-insensitively (e.g., `Path` and `PATH` refer
     to the same variable); a runtime `env` object containing two distinct keys
     that collide case-insensitively MUST be rejected before launch.
 
-#### Scenario: Dual exact-or-folded Windows deny rules catch case variants and negated-class exact matches
+#### Scenario: Windows deny bare command and dual exact-or-folded envvar-regex catch case variants and negated-class exact matches
 - **WHEN** an otherwise-permitting allow grant is active (positive allow
   control) and separate isolated `[[deny-commands]]` cases configure:
   (a) exact bare `command = "cmd"` tested against `CMD`, `CMD.EXE`, and
   `c:\Windows\System32\CMD.EXE`;
-  (b) `command-regex = "^cmd$"` tested against bare `CMD`, and independently
-  `command-regex = "^cmd[.]exe$"` tested against `CMD.EXE` and
-  `c:\Windows\System32\CMD.EXE` (preserving existing bare/basename subjects
-  with suffix);
-  (c) `command-regex = "^[^a]+$"` tested against bare `"A"`; and
-  (d) an inline-scoped pattern such as `(?-i:...)`
+  (b) `envvar-regex = "^[^a]+$"` tested against runtime env key `"A"`; and
+  (c) `envvar-regex` with case-variant and inline-scoped `(?-i:...)` keys
 - **THEN** each isolated deny case rejects its target with `confinement_denied`
   while the unblocked positive allow control succeeds, preserving exact matches
   under negated character classes alongside folded case-variant matches
 
 #### Scenario: Case-sensitive directory and Unicode Kelvin-sign controls refuse unintended allow matches
-- **WHEN** (a) an allow-only policy grants exact `command-path`,
-  `command-path-regex`, or bare `command-regex` for lowercase `tool.exe` in a
-  case-sensitive or unproven Windows directory containing distinct `Tool.exe`,
-  OR (b) an allow-only policy grants ASCII `command-path` or
-  `command-path-regex` for `C:\cidir\k.exe` in a verified case-insensitive
-  directory and a caller requests `C:\cidir\K.exe` (Unicode Kelvin sign
-  `U+212A`)
+- **WHEN** (a) an allow-only policy grants exact path or bare `command` /
+  `--command-constraint` for lowercase `tool.exe` in a case-sensitive or
+  unproven Windows directory containing distinct `Tool.exe`, OR (b) an
+  allow-only policy grants ASCII path `command` for `C:\cidir\k.exe` in a
+  verified case-insensitive directory and a caller requests `C:\cidir\K.exe`
+  (Unicode Kelvin sign `U+212A`)
 - **THEN** both `Tool.exe` and `K.exe` fail closed with `confinement_denied`
   (tested in isolation without any deny rule masking the allow evaluation)
 
-#### Scenario: Drive-relative and non-round-tripping Windows paths are refused fail-closed
-- **WHEN** a caller requests `command = "C:tool.exe"`, `cwd = "C:subdir"`, or
-  a path whose stripped form does not round-trip to the verified canonical
-  object
-- **THEN** the request is rejected with `confinement_denied` without consulting
-  ambient per-drive `cwd` or launching a different object
+#### Scenario: Drive-relative, root-relative, and non-round-tripping Windows paths are refused fail-closed
+- **WHEN** a caller or policy supplies `command = "C:tool.exe"`,
+  `command = "\\dir\\tool.exe"`, `cwd = "C:subdir"`, `cwd = "\\subdir"`, or a
+  path whose stripped form does not round-trip to the verified canonical object
+- **THEN** the request or startup policy is rejected fail-closed without
+  consulting ambient per-drive `cwd`, ambient current drive, or launching a
+  different object
+
+#### Scenario: Native parent traversal over linked directories preserves OS semantics for command and cwd
+- **WHEN** `link` is an existing symlink (Unix) or directory junction
+  (Windows) targeting an external directory `other/sub`, and a policy supplies
+  `link/../tool` (with `tool` existing or missing) or `--cd-constraint link/..`
+  where `other/tool` and `repo/tool` are distinct targets
+- **THEN** on Unix the resolved target binds to `other/tool` (symlink-target
+  parent), and on Windows the resolved target binds to `repo/tool` (native
+  Win32 original-prefix parent matching runtime `fs::canonicalize`, never
+  silently authorizing `other/tool` on another drive)
 
 #### Scenario: NTFS directory junction escaping a Windows cd-constraint root is refused
 - **WHEN** `--cd-constraint C:\workspace` is configured and `C:\workspace\link`
