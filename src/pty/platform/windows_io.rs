@@ -450,12 +450,14 @@ fn classify_read_error(err: u32) -> PollRead {
 /// Never adds fixed grace past `timeout`; on cancellation, timeout, or wait
 /// error hands off any non-terminal IRP and its transitive [`LiveWorkGuard`]
 /// to [`DetachedIoReaper`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_overlapped_cancellable(
     pipe: &Arc<WinHandle>,
     cancel: &CancelEvent,
     data: &[u8],
     timeout: Duration,
     hooks: Option<&Arc<WindowsFaultHooks>>,
+    force_cancel_pending_write: Option<&AtomicBool>,
     io_reaper: &DetachedIoReaper,
     work_tracker: &Arc<LiveWorkTracker>,
 ) -> io::Result<usize> {
@@ -517,13 +519,19 @@ pub(super) fn write_overlapped_cancellable(
             h.signal_write_io_pending();
         }
 
-        let rem_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(u128::from(u32::MAX - 1)) as u32;
-        let handles = [op.io_event.raw(), cancel.raw_handle()];
-        let wait_rc = unsafe {
-            WaitForMultipleObjects(2, handles.as_ptr(), 0, rem_ms.max(1))
+        let force_cancel = force_cancel_pending_write
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        let wait_rc = if force_cancel {
+            WAIT_OBJECT_0 + 1
+        } else {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX - 1)) as u32;
+            let handles = [op.io_event.raw(), cancel.raw_handle()];
+            unsafe {
+                WaitForMultipleObjects(2, handles.as_ptr(), 0, rem_ms.max(1))
+            }
         };
         if wait_rc == WAIT_OBJECT_0 {
             let mut transferred: u32 = 0;
@@ -708,6 +716,7 @@ mod tests {
                 &vec![b'A'; 262_144],
                 Duration::from_secs(5),
                 Some(&wh_t),
+                None,
                 &wr_t,
                 &wt_t,
             )

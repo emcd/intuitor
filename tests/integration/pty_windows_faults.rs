@@ -396,6 +396,7 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
     let cancel_entered = new_gate();
     let cancel_gate = new_gate();
     let _cancel_guard = GateGuard(Arc::clone(&cancel_gate));
+    let force_cancel_write = Arc::new(AtomicBool::new(true));
     let hooks = Arc::new(WindowsFaultHooks {
         delay_cancel_io: AtomicBool::new(true),
         write_io_pending_entered: Some(Arc::clone(&write_pending)),
@@ -406,7 +407,10 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
     let mgr = Arc::new(
         SessionManager::with_runtime(
             &build_cfg(&tmp, 2_000),
-            Arc::new(WindowsPtyRuntime::with_hooks(Arc::clone(&hooks))),
+            Arc::new(WindowsPtyRuntime::with_hooks_and_pending_write_cancel(
+                Arc::clone(&hooks),
+                Arc::clone(&force_cancel_write),
+            )),
         )
         .expect("manager"),
     );
@@ -431,9 +435,10 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
         .matched
     );
 
-    // Wait causally for write-specific `ERROR_IO_PENDING` against the
-    // non-reading `ping` child before closing so `CancelIoEx` MUST detach it
-    // into `DetachedIoReaper` and enter `cancel_entered`.
+    // Establish gated detached write ownership BEFORE close with the console
+    // completely free: `WriteFile` returns `ERROR_IO_PENDING`, the fault hook
+    // drives the production cancel/detach branch into `DetachedIoReaper`, and
+    // we verify `Interrupted` cancellation before calling `close_session`.
     let mgr_w = Arc::clone(&mgr);
     let sid = s.session_id;
     let write_task = tokio::spawn(async move {
@@ -443,22 +448,44 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
     tokio::task::spawn_blocking(move || wait_gate(&wp_w))
         .await
         .expect("write_io_pending entered");
+    let ce_w = Arc::clone(&cancel_entered);
+    tokio::task::spawn_blocking(move || wait_gate(&ce_w))
+        .await
+        .expect("detached write entered DetachedIoReaper");
+
+    // Disable delay/force flags now that the write IRP is parked in the reaper
+    // so close-time teardown runs with console and reader completely unblocked.
+    hooks.delay_cancel_io.store(false, Ordering::Release);
+    force_cancel_write.store(false, Ordering::Release);
+
+    let write_res = write_task.await.expect("write task join");
+    assert!(
+        matches!(
+            &write_res,
+            Err(PtyError::Io(msg)) if msg.contains("pty write cancelled")
+        ),
+        "detached pending write must fail with 'pty write cancelled', got {write_res:?}"
+    );
 
     let start = Instant::now();
     let close = mgr
         .close_session(s.session_id, SignalKind::SigTerm, Some(300))
         .await
-        .expect("close with delayed CancelIoEx");
+        .expect("close with parked DetachedIoReaper write");
     assert!(close.reaped);
     assert!(
         close.teardown_timed_out,
-        "delayed CancelIoEx reaper held past 300ms must report timeout"
+        "parked DetachedIoReaper write held past 300ms must report timeout"
     );
-    assert!(start.elapsed() < Duration::from_secs(2));
     assert!(
-        is_gate_open(&cancel_entered),
-        "DetachedIoReaper must have actually received the detached IRP"
+        close
+            .timed_out_components
+            .contains(&"platform_helper".to_string()),
+        "timeout must attribute to platform_helper, got {:?}",
+        close.timed_out_components
     );
+    assert_eq!(hooks.close_console_count.load(Ordering::Acquire), 1);
+    assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(
         mgr.slot_counts().unresolved_teardown_count,
         1,
@@ -467,11 +494,6 @@ async fn windows_delayed_cancel_io_bounds_close_and_retains_slot() {
     assert_eq!(mgr.slot_counts().total(), 1);
 
     open_gate(&cancel_gate);
-    let write_res = write_task.await.expect("write task join");
-    assert!(
-        matches!(&write_res, Err(PtyError::Io(_))),
-        "gated pending write must fail with I/O cancellation (not SessionNotFound), got {write_res:?}"
-    );
     wait_until_slots_zero(&mgr).await;
 }
 

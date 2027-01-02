@@ -337,6 +337,7 @@ pub(super) struct WindowsPtyShared {
     work_tracker: Arc<LiveWorkTracker>,
     mailbox: Mutex<Option<Arc<WorkerMailbox>>>,
     hooks: Option<Arc<WindowsFaultHooks>>,
+    force_cancel_pending_write: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for WindowsPtyShared {
@@ -356,6 +357,7 @@ impl WindowsPtyShared {
         io_reaper: Arc<DetachedIoReaper>,
         close_finished: Arc<CancelEvent>,
         hooks: Option<Arc<WindowsFaultHooks>>,
+        force_cancel_pending_write: Option<Arc<AtomicBool>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             closing: AtomicBool::new(false),
@@ -369,6 +371,7 @@ impl WindowsPtyShared {
             work_tracker: LiveWorkTracker::new(),
             mailbox: Mutex::new(None),
             hooks,
+            force_cancel_pending_write,
         })
     }
 
@@ -591,6 +594,7 @@ impl WindowsPtyWriter {
             data,
             timeout,
             self.shared.hooks.as_ref(),
+            self.shared.force_cancel_pending_write.as_deref(),
             &self.shared.io_reaper,
             &self.shared.work_tracker,
         )
@@ -608,12 +612,13 @@ pub struct WindowsPtyChildEnd {
 /// pipes, and a ConPTY (`CreatePseudoConsole`), immediately closing child-side
 /// pipe ends in the parent.
 pub fn open_windows_pty(size: PtySize) -> io::Result<PlatformPty> {
-    open_windows_pty_with_hooks(size, None)
+    open_windows_pty_with_hooks(size, None, None)
 }
 
 pub(super) fn open_windows_pty_with_hooks(
     size: PtySize,
     hooks: Option<Arc<WindowsFaultHooks>>,
+    force_cancel_pending_write: Option<Arc<AtomicBool>>,
 ) -> io::Result<PlatformPty> {
     // Reserve independent ClosePseudoConsole and detached overlapped I/O
     // cleanup threads BEFORE acquiring any HPCON so teardown never needs to
@@ -684,6 +689,7 @@ pub(super) fn open_windows_pty_with_hooks(
         io_reaper,
         close_finished,
         hooks,
+        force_cancel_pending_write,
     );
     let writer_inner = Arc::new(WindowsPtyWriter {
         pipe: Arc::clone(&parent_write),
@@ -732,13 +738,31 @@ pub fn spawn_direct_windows(
 /// injection for native Windows qualification tests.
 pub struct WindowsPtyRuntime {
     hooks: Arc<WindowsFaultHooks>,
+    force_cancel_pending_write: Option<Arc<AtomicBool>>,
 }
 
 impl WindowsPtyRuntime {
     /// Creates a Windows runtime wired with `hooks`.
     #[must_use]
     pub fn with_hooks(hooks: Arc<WindowsFaultHooks>) -> Self {
-        Self { hooks }
+        Self {
+            hooks,
+            force_cancel_pending_write: None,
+        }
+    }
+
+    /// Creates a Windows runtime wired with `hooks` and a flag forcing the
+    /// cancel/detach branch immediately after an overlapped `WriteFile`
+    /// returns `ERROR_IO_PENDING`.
+    #[must_use]
+    pub fn with_hooks_and_pending_write_cancel(
+        hooks: Arc<WindowsFaultHooks>,
+        force_cancel_pending_write: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            hooks,
+            force_cancel_pending_write: Some(force_cancel_pending_write),
+        }
     }
 }
 
@@ -748,7 +772,11 @@ impl PtyRuntime for WindowsPtyRuntime {
     }
 
     fn open_pty(&self, size: PtySize) -> io::Result<PlatformPty> {
-        open_windows_pty_with_hooks(size, Some(Arc::clone(&self.hooks)))
+        open_windows_pty_with_hooks(
+            size,
+            Some(Arc::clone(&self.hooks)),
+            self.force_cancel_pending_write.clone(),
+        )
     }
 
     fn spawn_child(

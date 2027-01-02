@@ -4,6 +4,7 @@
 //! workers.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,9 @@ use intuitor::configuration::{
     CACHE_DIRECTORY_ENVVAR, CONFIGURATION_DIRECTORY_ENVVAR, Cli, Configuration,
 };
 use intuitor::pty::platform::unix::UnixProcessSupervisor;
-use intuitor::pty::platform::{PlatformCancel, PlatformPtyReader};
+use intuitor::pty::platform::{
+    ChildExitStatus, PlatformCancel, PlatformPtyReader,
+};
 use intuitor::pty::worker::{
     TimedThread, WorkerMailbox, spawn_pty_reader_thread,
 };
@@ -63,6 +66,10 @@ fn open_gate(gate: &(Mutex<bool>, Condvar)) {
     let (lock, cvar) = gate;
     *lock.lock().unwrap() = true;
     cvar.notify_all();
+}
+
+fn is_gate_open(gate: &(Mutex<bool>, Condvar)) -> bool {
+    *gate.0.lock().unwrap()
 }
 
 struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
@@ -692,15 +699,24 @@ os._exit(0)
 #[tokio::test]
 async fn late_lifecycle_reply_preserves_forced_kill_and_exit_through_close_session()
  {
-    struct GatedReapAfterKillSup {
+    struct ScriptedExitGatedReapSup {
         inner: UnixProcessSupervisor,
+        killed: AtomicBool,
+        reap_entered: Arc<(Mutex<bool>, Condvar)>,
         release_reap: Arc<(Mutex<bool>, Condvar)>,
     }
-    impl ProcessSupervisor for GatedReapAfterKillSup {
+    impl ProcessSupervisor for ScriptedExitGatedReapSup {
         fn probe_exit_no_reap(&self, pid: u32) -> WaitProbe {
+            if self.killed.load(Ordering::Acquire) {
+                return WaitProbe::Exited(ChildExitStatus {
+                    code: None,
+                    signal: Some(libc::SIGKILL),
+                });
+            }
             self.inner.probe_exit_no_reap(pid)
         }
         fn try_reap(&self, pid: u32) -> ReapProbe {
+            open_gate(&self.reap_entered);
             wait_gate(&self.release_reap);
             self.inner.try_reap(pid)
         }
@@ -709,27 +725,43 @@ async fn late_lifecycle_reply_preserves_forced_kill_and_exit_through_close_sessi
             pgid: u32,
             signal: SignalKind,
         ) -> Result<(), i32> {
-            self.inner.signal_group(pgid, signal)
+            let res = self.inner.signal_group(pgid, signal);
+            if signal == SignalKind::SigKill && res.is_ok() {
+                self.killed.store(true, Ordering::Release);
+            }
+            res
         }
-        fn inspect_group(&self, _: u32, _: u32, _: bool) -> GroupState {
-            GroupState::Unknown("simulated unknown group".to_string())
+        fn inspect_group(
+            &self,
+            _: u32,
+            _: u32,
+            leader_exited: bool,
+        ) -> GroupState {
+            if leader_exited && self.killed.load(Ordering::Acquire) {
+                GroupState::Empty
+            } else {
+                GroupState::Occupied
+            }
         }
     }
 
     let tmp = TempDir::new().expect("tempdir");
+    let reap_entered = Arc::new((Mutex::new(false), Condvar::new()));
     let release_reap = Arc::new((Mutex::new(false), Condvar::new()));
     let _guard = GateGuard(Arc::clone(&release_reap));
     let mgr = SessionManager::with_supervisor(
         &build_config(&tmp, &[]),
-        Arc::new(GatedReapAfterKillSup {
+        Arc::new(ScriptedExitGatedReapSup {
             inner: UnixProcessSupervisor,
+            killed: AtomicBool::new(false),
+            reap_entered: Arc::clone(&reap_entered),
             release_reap: Arc::clone(&release_reap),
         }),
     )
     .expect("manager");
 
     let s = mgr
-        .spawn_session(sh_req("trap '' TERM; echo ARMED; sleep 30"))
+        .spawn_session(sh_req("echo ARMED; sleep 30"))
         .await
         .expect("spawn");
     assert!(
@@ -747,11 +779,16 @@ async fn late_lifecycle_reply_preserves_forced_kill_and_exit_through_close_sessi
     );
 
     let close = mgr
-        .close_session(s.session_id, SignalKind::SigTerm, Some(240))
+        .close_session(s.session_id, SignalKind::SigKill, Some(240))
         .await
         .expect("close");
+    assert!(
+        is_gate_open(&reap_entered),
+        "lifecycle must have entered gated try_reap"
+    );
     assert!(close.forced_kill, "fallback must preserve observed SIGKILL");
     assert!(!close.reaped, "try_reap is still gated past manager cutoff");
+    assert!(!close.ownership_lost);
     assert_eq!(close.exit_status, Some(128 + libc::SIGKILL));
     assert!(close.teardown_timed_out);
     assert!(
@@ -765,6 +802,7 @@ async fn late_lifecycle_reply_preserves_forced_kill_and_exit_through_close_sessi
             .contains(&"lifecycle_owner".to_string())
     );
     assert_eq!(mgr.slot_counts().unresolved_teardown_count, 1);
+    assert_eq!(mgr.slot_counts().total(), 1);
 
     open_gate(&release_reap);
     let end = Instant::now() + Duration::from_secs(2);
