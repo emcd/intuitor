@@ -1,6 +1,6 @@
 [package]
 name = "intuitor"
-version = "0.2.0"
+version = "0.3.0"
 description = "A camera obscura for terminals: MCP server for PTY control and deterministic headless terminal screenshots."
 authors = []
 license = "Apache-2.0"

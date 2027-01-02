@@ -7,10 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
 ### Changed
 
 - **Breaking:** Remove `command-path`, `command-path-regex`, and `command-regex` from `[[allow-commands]]`/`[[deny-commands]]`, and remove CLI `--command-path-regex` and `--command-regex`. Unify bare and path-bearing command literals under required TOML `command` and repeatable CLI `--command-constraint <CMD_OR_PATH>` (dispatched by path separator, mirroring `--cd-constraint`).
 - Allow path-bearing `command` / `--command-constraint` targets and `--cd-constraint` / `cd-constraints` directories to start cleanly before they exist on disk (e.g., fresh checkouts or after `cargo clean`), using forward component-by-component startup validation anchored to `-C` while keeping runtime `spawn_session` checks fail-closed and adding fail-safe deferred `[[deny-commands]]` resolution.
+- Revalidate the frozen default startup `-C` working directory when `cwd` is omitted on `spawn_session`, reject directory-only trailing command syntax at startup, reject embedded Windows drive-prefix segments and Windows root-relative paths, and enforce tri-state `FileIdInfo` fail-closed handling on present Windows deny targets.
 - Emit a `stderr` startup warning when Intuitor runs in default-deny confinement mode with zero allow grants, enrich the zero-grants `confinement_denied` error with actionable CLI flag and `intuitor.toml` hints, and add single-binary confinement and practical session tips to `README.md` and `documentation/usage.md`.
 
 ### Fixed
